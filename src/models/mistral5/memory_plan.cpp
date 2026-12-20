@@ -178,7 +178,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.cells + (uint64_t) sz.slots * slot_bytes(g, mtp);
     c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot, req, free_b, experts);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
