@@ -67,7 +67,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
                                       DraftTree* __restrict__ out, const float* __restrict__ u_scale,
-                                      const float* __restrict__ c_scale, SelectorRows sel) {
+                                      const float* __restrict__ c_scale) {
     extern __shared__ float ph[];   // [rank]
     __shared__ float edge_s[64];
     __shared__ float best_score[32];
@@ -102,16 +102,14 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
         const int p = expand_dep;
         const int32_t prev = expand_tok;
         const float* row = lp_rows + (size_t) p * stride;
-        const uint16_t* pr = prev >= 0 ? selector_row(pred, sel.pred_all, sel.col_of, prev, rank) : nullptr;
-        ph[r] = pr != nullptr ? __uint_as_float((uint32_t) pr[r] << 16) * h[(size_t) p * rank + r] : 0.0f;
+        ph[r] = prev >= 0 ? __uint_as_float((uint32_t) pred[(size_t) prev * rank + r] << 16) * h[(size_t) p * rank + r] : 0.0f;
         __syncthreads();
         for (int k = warp; k < top; k += warps) {
             const int32_t cand = __float_as_int(row[2 + 2 * k]);
             float v = 0.0f;
             if (cand >= 0) {
-                const uint16_t* sr = selector_row(succ, sel.succ_all, sel.col_of, cand, rank);
                 for (int i = lane; i < rank; i += 32)
-                    v += ph[i] * __uint_as_float((uint32_t) sr[i] << 16);
+                    v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -368,7 +366,7 @@ __global__ void __launch_bounds__(kTreeWarps * 32) candidate_tree_pairs_kernel(
 
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel) {
+                    const float* u_scale, const float* c_scale, float* pairs) {
     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
@@ -376,12 +374,12 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel);
+                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{});
         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(kTreeWarps * 32), 0, st, lp_rows, stride, top, anchor, max_depth,
                    n_nodes, out, u_scale, c_scale, pairs);
     } else {
         candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor,
-                                                                               max_depth, n_nodes, out, u_scale, c_scale, sel);
+                                                                               max_depth, n_nodes, out, u_scale, c_scale);
     }
     check("candidate_tree");
 }
