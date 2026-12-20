@@ -3,12 +3,13 @@
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
-//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows.
+//     kernels read them; a pair's rows are bitwise the same alone and in windows of 2 to 160 rows.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -290,7 +291,7 @@ int main() {
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
         unsigned long long* dtb = up(tb);
-        const int RW = 128, PW = RW * K;
+        const int RW = 160, PW = RW * K;
         std::vector<float> gx((size_t) RW * H);
         for (float& v : gx) v = nd(rng);
         for (int t = 0; t < RW; ++t) gx[(size_t) t * H + rng() % H] *= 12.0f;
@@ -300,12 +301,19 @@ int main() {
         CK(cudaMalloc(&tptr, (size_t) PW * 8)); CK(cudaMalloc(&tst, (size_t) (PW + 2) * 4)); CK(cudaMalloc(&tng, 4));
         CK(cudaMalloc(&tdst, (size_t) PW * 4)); CK(cudaMalloc(&ttok, (size_t) PW * 4));
         // rows t0 .. t0 + n of gx with the choices gi: y [n * K][H], h by pair [n * K][F] (unscrambled)
-        auto run = [&](int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp) {
+        auto run = [&](int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp,
+                       bool pdl = false, bool first_plain = false) {
             int32_t* dgi = up(gi);
+            CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
+            CK(cudaMemsetAsync(th, 0, (size_t) n * K * F * 2, nullptr));
+            CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
             basalt::kernels::moe_plan(dgi, n, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
-            moe::gate_up_tile(ex, tp, dgx + (size_t) t0 * H, n, xh, th, nullptr);
-            moe::down_tile(ex, tp, th, ty, nullptr);
+            {
+                basalt::kernels::PdlScope ps(pdl, first_plain);
+                moe::gate_up_tile(ex, tp, dgx + (size_t) t0 * H, n, xh, th, nullptr);
+                moe::down_tile(ex, tp, th, ty, nullptr);
+            }
             CK(cudaDeviceSynchronize());
             y = down_(ty, (size_t) n * K * H);
             const auto h16 = down_(th, (size_t) n * K * F);
@@ -357,13 +365,13 @@ int main() {
             report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
             report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
         }
-        // invariance: row 5 alone, then inside windows of 8, 31, 64 and 128 rows
+        // invariance: row 5 alone, then inside windows of 2, 8, 31, 64, 128 and 160 rows
         int bad_t = 0;
         for (const int spread : {E, 12}) {
             const auto all = choices(RW, spread);
             std::vector<float> y1, h1;
             run(5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
-            for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 31}, {0, 64}, {0, 128}}) {
+            for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 8}, {0, 31}, {0, 64}, {0, 128}, {0, 160}}) {
                 std::vector<float> yy, hh;
                 run(t0, n, std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
                 const int row = 5 - t0;
@@ -374,8 +382,33 @@ int main() {
             }
         }
         fails += bad_t != 0;
+        // PDL parity: PdlScope(true) and PdlScope(true, true) must match the plain launch bit for bit on every active shape
+        std::printf("tile PDL parity (PdlScope(true) and PdlScope(true, true) vs plain):\n");
+        {
+            int bad_pdl = 0;
+            const auto all = choices(RW, E);
+            for (const int n : {1, 2, 8, 31, 64, 128, 160}) {
+                const std::vector<int32_t> gi(all.begin(), all.begin() + (size_t) n * K);
+                std::vector<float> y_plain, h_plain, y_pdl, h_pdl, y_fp, h_fp;
+                run(0, n, gi, y_plain, h_plain, false, false);
+                basalt::kernels::pdl_count() = 0;
+                run(0, n, gi, y_pdl, h_pdl, true, false);
+                const long c_pdl = basalt::kernels::pdl_count();
+                basalt::kernels::pdl_count() = 0;
+                run(0, n, gi, y_fp, h_fp, true, true);
+                const long c_fp = basalt::kernels::pdl_count();
+                const bool eq_pdl = c_pdl > 0 && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
+                                    !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
+                const bool eq_fp = c_fp > 0 && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
+                                   !std::memcmp(h_fp.data(), h_plain.data(), h_plain.size() * 4);
+                std::printf("  %3d rows (%4d pairs): PdlScope(true) %s (%ld pdl), PdlScope(true, true) %s (%ld pdl)\n",
+                            n, n * K, eq_pdl ? "bitwise equal" : "DIFFER", c_pdl, eq_fp ? "bitwise equal" : "DIFFER", c_fp);
+                bad_pdl += !eq_pdl + !eq_fp;
+            }
+            fails += bad_pdl != 0;
+        }
         std::printf("microbench, tile (moe_plan included), per call:\n");
-        for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {64, 24}}) {
+        for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {160, E}, {64, 24}}) {
             const auto gi = choices(rows, spread);
             int32_t* dgi = up(gi);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
