@@ -28,17 +28,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
-            // Skip only complete ring overwrites within this call, before its final grid piece.
-            const int64_t final_start = (r.pos + r.n_tokens - 1) / kChunk * kChunk;
-            const bool omit = ds_ && !m_.cut().split() && final_start - (at + n) >= ds_->cells;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, t0 + n < r.n_tokens, omit);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            if (omit) ds_->from = ds_->end = at + n;
-            else if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);

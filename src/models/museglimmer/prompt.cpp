@@ -159,7 +159,7 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1, bool kv_only_last, bool omit_draft) {
+                       int l1) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -173,7 +173,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, kv_only_last, omit_draft);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -196,7 +196,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced, bool kv_only_last, bool omit_draft) {
+                         cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
@@ -222,11 +222,6 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
-        // No subsequent layer reads the final residual. Preserve every tap that survives the ring.
-        if (kv_only_last && l + 1 == g.n_layers && (omit_draft || !m.has_drafter() || kTapLayers[kTaps - 1] < l)) {
-            if (paced) cudaEventRecord(pace_[(l / kSlice) % 2], st);
-            break;
-        }
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
@@ -244,7 +239,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         ffn_end(fe, rows, E, st);
         if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
-            if (!omit_draft && kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
