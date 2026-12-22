@@ -13,6 +13,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -306,7 +307,9 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const uint32_t c1 = (raw[r1 * C::kRowF + (d1 >> 1)] >> ((d1 & 1) * 4)) & 15u;
             const float s0 = kv4_scale_value(raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4]);
             const float s1 = kv4_scale_value(raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4]);
-            return pack_h2(kv4_value(c0) * s0, kv4_value(c1) * s1);
+            const auto codes = (__nv_fp4x2_storage_t) (c0 | (c1 << 4));
+            const float2 pair = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(codes, __NV_E2M1)));
+            return pack_h2(pair.x * s0, pair.y * s1);
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];
             if constexpr (KF == (int) KvType::F8) {
