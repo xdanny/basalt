@@ -323,6 +323,8 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Independent target draws for every lookup row, with the same counters as single-token decoding.
+    virtual bool sampled_lookup() const { return false; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

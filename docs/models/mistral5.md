@@ -175,10 +175,11 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
-  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  and not loaded. With three drafts on one card, a lone request can verify copies on already mapped
+  KV pages, up to 31 drafts with one configured slot or 15 with several. Lookup also searches the JSON-escaped
+  form of recent multiline source text. The model draws each target token at its own position, accepts matching
+  drafts and emits the first mismatch. Greedy requests can also extend repeating sequences and counters.
+  Grammars and concurrent requests keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 
 ## Speed

@@ -143,8 +143,11 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        // A lone request can use the existing per-session records, logits, picks and logprob scratch.
+        return m_.drafts() == kMaxDrafts && (m_.slots() == 1 || !m_.tier()->peer()) ? w_.R : max_window();
     }
+    // Lookup proposals are point masses. Keep each matching target draw and emit the first mismatch.
+    bool sampled_lookup() const override { return !m_.tier()->peer(); }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;

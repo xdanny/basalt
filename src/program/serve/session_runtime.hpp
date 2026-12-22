@@ -220,6 +220,7 @@ public:
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
     // session_request.cpp
+    void prepare_lookup(basalt::spec::SuffixDrafter& index);
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }

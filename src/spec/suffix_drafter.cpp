@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <string>
 
 namespace basalt::spec {
 
@@ -17,50 +18,128 @@ uint64_t mix(uint64_t x) {
 }
 }  // namespace
 
-SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int fill_cap)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)) {
-    while (max_cap_ < capacity_tokens * 2) max_cap_ <<= 1;   // load factor <= 0.5 at the nominal capacity
-    size_t cap = std::min(max_cap_, kFirstCap);
-    table_.assign(cap, Slot{});
-    long_.assign(cap, Slot{});
-    mask_ = cap - 1;
+void SuffixDrafter::Automaton::clear() {
+    states.assign(1, {});
+    edges.assign(1, {});
+    table.clear();
+    last = 0;
+    tail = {};
 }
 
-void SuffixDrafter::reset() {
-    hist_.clear();
-    for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
-    dirty_.clear();
-    used_[0] = used_[1] = 0;
-    last_match_ = 0;
-    cursor_next_ = 0;
+size_t SuffixDrafter::Automaton::slot(uint32_t from, int32_t token) const {
+    const size_t mask = table.size() - 1;
+    size_t i = mix(((uint64_t) from << 32) | (uint32_t) token) & mask;
+    while (table[i]) {
+        const Edge& e = edges[table[i]];
+        if (e.from == from && e.token == token) break;
+        i = (i + 1) & mask;
+    }
+    return i;
 }
 
-void SuffixDrafter::grow() {
-    const size_t cap = std::min(max_cap_, (mask_ + 1) * 2);
-    if (cap == mask_ + 1) return;
-    std::vector<Slot> old[2] = {std::move(table_), std::move(long_)};
-    table_.assign(cap, Slot{});
-    long_.assign(cap, Slot{});
-    mask_ = cap - 1;
-    std::vector<uint32_t> was = std::move(dirty_);
-    dirty_.clear();
-    used_[0] = used_[1] = 0;
-    for (const uint32_t d : was) {   // in the order they were filled, so each key probes as it did
-        const Slot& s = old[d & kLongBit ? 1 : 0][d & ~kLongBit];
-        *find_slot(d & kLongBit ? long_ : table_, s.key, true) = s;
+void SuffixDrafter::Automaton::add(uint32_t from, int32_t token, uint32_t to) {
+    if (edges.size() * 3 > table.size() * 2) {
+        table.assign(std::max<size_t>(64, 2 * table.size()), 0);
+        for (uint32_t i = 1; i < edges.size(); ++i)
+            table[slot(edges[i].from, edges[i].token)] = i;
+    }
+    const uint32_t id = (uint32_t) edges.size();
+    edges.push_back({from, to, states[from].first, token});
+    table[slot(from, token)] = id;
+    states[from].first = id;
+}
+
+// A state represents lengths strictly above its suffix link's length through its own. Falling back
+// loses at least one matched token. A successful transition adds one, subject to the query limit.
+void SuffixDrafter::Automaton::advance(Path& path, int32_t token, uint32_t limit) const {
+    if (table.empty()) return;
+    for (;;) {
+        if (const uint32_t e = table[slot(path.state, token)]) {
+            path.state = edges[e].to;
+            path.length = std::min(limit, path.length + 1);
+            while (states[states[path.state].link].length >= path.length) path.state = states[path.state].link;
+            return;
+        }
+        if (!path.state) return;
+        path.state = states[path.state].link;
+        path.length = states[path.state].length;
     }
 }
 
+SuffixDrafter::Match SuffixDrafter::Automaton::extend(int32_t token, uint32_t limit) {
+    const uint32_t cur = (uint32_t) states.size(), n = states[last].length + 1;
+    states.push_back({n, 0, 0, 0});
+    uint32_t p = last;
+    for (;;) {
+        const uint32_t e = table.empty() ? 0 : table[slot(p, token)];
+        if (e) {
+            const uint32_t q = edges[e].to;
+            if (states[q].length == states[p].length + 1) {
+                states[cur].link = q;
+            } else {
+                const uint32_t clone = (uint32_t) states.size();
+                states.push_back({states[p].length + 1, states[q].link, 0, states[q].end});
+                for (uint32_t j = states[q].first; j; j = edges[j].next)
+                    add(clone, edges[j].token, edges[j].to);
+                states[cur].link = states[q].link = clone;
+                if (tail.state == q && tail.length <= states[clone].length) tail.state = clone;
+                for (;;) {
+                    const uint32_t id = table[slot(p, token)];
+                    if (!id || edges[id].to != q) break;
+                    edges[id].to = clone;
+                    if (!p) break;
+                    p = states[p].link;
+                }
+            }
+            break;
+        }
+        add(p, token, cur);
+        if (!p) break;
+        p = states[p].link;
+    }
+    last = cur;
+    // Start at the bounded tail, never at the head of a potentially million-link run of identical tokens.
+    // Save the newest previous occurrence before marking this prefix's suffixes (at most limit links).
+    if (n <= limit) tail = {cur, n};
+    else advance(tail, token, limit);
+    Match best;
+    for (uint32_t v = tail.state; v; v = states[v].link) {
+        State& s = states[v];
+        if (!best.length && s.end) best = {s.end, (int) std::min(limit, s.length)};
+        s.end = n;
+    }
+    return best;
+}
+
+SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int fill_cap)
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)),
+      capacity_(std::clamp<size_t>(capacity_tokens, 1, UINT32_MAX / 6)) {}
+
+void SuffixDrafter::reset() {
+    hist_.clear();
+    raw_.clear();
+    dropped_ = 0;
+    previous_ = {};
+    start_reply(0);
+}
+
+void SuffixDrafter::start_reply(size_t prompt_tokens) {
+    boundary_ = prompt_tokens;
+    last_match_ = 0;
+    cursor_next_ = 0;
+    shadow_.clear();
+    escaped_.clear();
+    quoted_ = {};
+}
+
 bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
-    const size_t h = hist_.size();
-    return h <= n && (h == 0 || std::memcmp(hist_.data(), tokens, h * sizeof(int32_t)) == 0);
+    return !dropped_ && hist_.size() <= n &&
+           (hist_.empty() || std::memcmp(hist_.data(), tokens, hist_.size() * sizeof(int32_t)) == 0);
 }
 
 void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
     if (!extend) reset();
-    last_match_ = 0;
-    // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
-    cursor_next_ = 0;
+    else start_reply(0);
     const size_t h = hist_.size();
     if (n > h) append(tokens + h, n - h);
 }
@@ -71,18 +150,12 @@ void SuffixDrafter::sync(const int32_t* tokens, size_t n) {
 
 bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pick, const SuffixDrafter* prepared) {
     const bool extend = is_prefix_of(tokens, n);
-    // Keep an ordinary extension cheap. Below capacity, equal histories retain the same positions regardless of table size.
-    if ((!extend || hist_.empty()) && prepared != nullptr && n < max_cap_ / 2 &&
-        min_match_ == prepared->min_match_ && max_match_ == prepared->max_match_ && max_cap_ == prepared->max_cap_ &&
-        fill_cap_ == prepared->fill_cap_ &&
-        !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
-        (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
+    if ((!extend || hist_.empty()) && prepared && !prepared->dropped_ && capacity_ == prepared->capacity_ &&
+        min_match_ == prepared->min_match_ && max_match_ == prepared->max_match_ && fill_cap_ == prepared->fill_cap_ &&
+        prepared->hist_.size() == n + 1 && prepared->hist_.back() == pick &&
+        (!n || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
         *this = *prepared;
-        last_match_ = 0;
-        // The copy brings prepared's cursor along, and this drafter's own names the history it is leaving: admission
-        // hands out a fresh index with no cursor, and the caller's next propose() searches one out - an append only
-        // advances a cursor a search established, it never establishes one.
-        cursor_next_ = 0;
+        start_reply(0);
         return true;
     }
     sync_prefix(tokens, n, extend);
@@ -90,184 +163,145 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
     return false;
 }
 
-uint64_t SuffixDrafter::key_at(size_t end) const {
-    const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
-    return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
-}
-
-uint64_t SuffixDrafter::long_key_at(size_t end) const {
-    uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (int i = 0; i < LONG_ORDER; ++i) h = mix(h ^ (uint32_t) hist_[end - (size_t) i]) + (uint64_t) i;
-    return h | 1ull;   // never 0
-}
-
-SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& table, uint64_t key, bool insert) {
-    for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
-        Slot& s = table[i];
-        if (s.key == key) return &s;
-        if (s.key == 0) {
-            if (!insert) return nullptr;
-            s.key = key;
-            dirty_.push_back((uint32_t) i | (&table == &long_ ? kLongBit : 0u));
-            ++used_[&table == &long_ ? 1 : 0];
-            return &s;
-        }
-    }
-    return nullptr;                                         // table full: the history outgrew its capacity
-}
-
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
-        // The appended token is the source's next token while the generation follows it; one token off and the
-        // cursor no longer names a source, so it goes. Compared before push_back: at a lag of one the cursor sits
-        // on the token just pushed, not on the source position it left.
-        if (cursor_next_ != 0) {
-            if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i]) ++cursor_next_;
-            else cursor_next_ = 0;
+        // Keep one full epoch at rollover. Each token is indexed at most twice, with a hard two-epoch bound.
+        if (hist_.size() == 2 * capacity_) {
+            hist_.erase(hist_.begin(), hist_.begin() + capacity_);
+            dropped_ += capacity_;
+            cursor_next_ = cursor_next_ > capacity_ ? cursor_next_ - capacity_ : 0;
+            raw_.clear();
+            for (int32_t t : hist_) raw_.extend(t, max_match_);
         }
-        hist_.push_back(tokens[i]);
-        const size_t end = hist_.size() - 1;
-        if (end < 2) continue;
-        if (std::max(used_[0], used_[1]) * 2 >= mask_ + 1) grow();   // up to max_cap_, the load factor stays <= 0.5
-        push(find_slot(table_, key_at(end), true), end);
-        if (end >= (size_t) LONG_ORDER - 1) push(find_slot(long_, long_key_at(end), true), end);
+        const int32_t token = tokens[i];
+        if (cursor_next_)
+            cursor_next_ = cursor_next_ < hist_.size() && hist_[cursor_next_] == token ? cursor_next_ + 1 : 0;
+        if (!escaped_.empty() && dropped_ + hist_.size() >= boundary_) shadow_.advance(quoted_, token, max_match_);
+        hist_.push_back(token);
+        previous_ = raw_.extend(token, max_match_);
     }
 }
 
-void SuffixDrafter::push(Slot* s, size_t end) {
-    if (s == nullptr) return;
-    for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-    s->pos[0] = (uint32_t) end;
-    if (s->n < WAYS) ++s->n;
-}
-
-int SuffixDrafter::propose(int max_k, int32_t* out) {
-    last_match_ = 0;
-    const size_t n = hist_.size();
-    if (n < 4 || max_k <= 0) return 0;
-    const size_t cur = n - 1;
-    // Read on from the position the last proposal used while the history still reproduces it: no search, and no
-    // chance of answering with another occurrence of the same suffix. The source has to still clear min_match_,
-    // the same bar the search has: below it the cursor is dropped and the search below decides. propose() does not
-    // move the cursor here - serve calls it twice in a round (a launch-skip check, then the draft itself) with no
-    // append() between, and a cursor that moved would hand the second call a proposal shifted by the first one's length.
-    if (cursor_next_ != 0 && cursor_next_ <= cur) {
-        int len = 0;
-        while (len < max_match_ && cursor_next_ > (size_t) len &&
-               hist_[cursor_next_ - 1 - (size_t) len] == hist_[cur - (size_t) len]) ++len;
-        if (len >= min_match_) {
-            last_match_ = len;
-            int k = 0;
-            for (size_t q = cursor_next_; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-            return k;
+void SuffixDrafter::index_escaped(const int32_t* tokens, size_t n, const Bytes& bytes, const Encode& encode) {
+    shadow_.clear();
+    escaped_.clear();
+    quoted_ = {};
+    if (!bytes || !encode) return;
+    // Bound token decoding, BPE work and shadow storage independently of context. Keep the newest passages.
+    constexpr size_t budget = 16384;
+    const size_t floor = n - std::min({n, capacity_, budget / 2});
+    size_t begin = n, left = budget;
+    while (begin > floor) {
+        const size_t width = bytes(tokens[begin - 1]).size();
+        if (width > left) break;
+        left -= width;
+        --begin;
+    }
+    std::vector<int32_t> ids;
+    std::string text;
+    int lines = 0;
+    bool code = false;
+    for (size_t i = begin; i <= n; ++i) {
+        const auto piece = i < n ? bytes(tokens[i]) : std::string_view{};
+        if (piece.empty()) {
+            // Special tokens separate passages. The sentinel cannot be a vocabulary id.
+            ids.clear();
+            if (lines >= 2 && code && encode(text, ids) && !ids.empty() && ids.size() <= budget - escaped_.size() - (size_t) !escaped_.empty()) {
+                if (!escaped_.empty()) escaped_.push_back(-1);
+                escaped_.insert(escaped_.end(), ids.begin(), ids.end());
+                if (escaped_.size() >= budget) break;
+            }
+            text.clear();
+            lines = 0;
+            code = false;
+            continue;
         }
-        cursor_next_ = 0;
-    }
-    // The trigram slot holds only the newest repeats of a common trigram; the long slot keeps the repeats of the last
-    // LONG_ORDER tokens, so an older source of a quoted stretch survives there. Longest match wins, the long slot's first.
-    const Slot* slots[2] = {n >= (size_t) LONG_ORDER ? find_slot(long_, long_key_at(cur), false) : nullptr,
-                            find_slot(table_, key_at(cur), false)};
-    size_t best_end = 0;
-    int best_len = 0;
-    for (const Slot* s : slots) {
-        if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
-            if (p >= cur) continue;                         // the current suffix itself
-            int len = 0;
-            while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
-        }
-    }
-    if (best_len < min_match_) {
-        cursor_next_ = 0;
-        return 0;
-    }
-    last_match_ = best_len;
-    // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
-    // the cursor advances one token per accepted one while the history reproduces the source.
-    cursor_next_ = best_end + 1;
-    int k = 0;
-    // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    return k;
-}
-
-const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>& table, uint64_t key) const {
-    for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
-        const Slot& s = table[i];
-        if (s.key == key) return &s;
-        if (s.key == 0) return nullptr;
-    }
-    return nullptr;
-}
-
-int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out) const {
-    if (match_out) *match_out = 0;
-    const size_t base_n = hist_.size(), tot = base_n + extra_n;
-    if (tot < 4 || max_k <= 0) return 0;
-    const size_t cur = tot - 1;
-    const auto at = [&](size_t idx) -> int32_t {
-        return idx < base_n ? hist_[idx] : extra[idx - base_n];
-    };
-    // A live cursor predicts the continuation of the source it locked onto. Run the same advance append() does -
-    // the source may run on into the hypothetical tokens themselves, exactly as it may into the accepted ones -
-    // and report the match the next propose() re-verifies backwards at its tail, so a launch-skip check and the
-    // draft it stands for cannot report different matches. The bar is the search's own: below min_match_ the
-    // cursor is dropped and the search decides, exactly as it does after a real append.
-    if (cursor_next_ != 0) {
-        size_t pos = cursor_next_;
-        bool live = true;
-        for (size_t i = 0; i < extra_n; ++i) {
-            if (pos < base_n + i && at(pos) == extra[i]) ++pos;
-            else { live = false; break; }
-        }
-        if (live && pos <= cur) {
-            int len = 0;
-            while (len < max_match_ && pos > (size_t) len &&
-                   at(pos - 1 - (size_t) len) == at(cur - (size_t) len)) ++len;
-            if (len >= min_match_) {
-                if (match_out) *match_out = len;
-                int k = 0;
-                for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
-                return k;
+        for (unsigned char c : piece) {
+            switch (c) {
+            case '\n': text += "\\n"; ++lines; break;
+            case '\t': text += "\\t"; code = true; break;
+            case '\r': text += "\\r"; break;
+            case '\b': text += "\\b"; break;
+            case '\f': text += "\\f"; break;
+            case '"': case '\\': text += '\\'; text += (char) c; code = true; break;
+            default:
+                if (c < 32) {
+                    constexpr char hex[] = "0123456789abcdef";
+                    text += "\\u00";
+                    text += hex[c >> 4];
+                    text += hex[c & 15];
+                } else {
+                    if (c == '{' || c == '=' || c == ';' || c == '(' || c == '`') code = true;
+                    text += (char) c;
+                }
             }
         }
     }
-    const uint64_t tri_key = [&] {
-        const uint64_t a = (uint32_t) at(cur - 2), b = (uint32_t) at(cur - 1), c = (uint32_t) at(cur);
-        return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
-    }();
-    uint64_t lkey = 0;
-    if (tot >= (size_t) LONG_ORDER) {
-        uint64_t h = 0x9E3779B97F4A7C15ull;
-        for (int i = 0; i < LONG_ORDER; ++i) h = mix(h ^ (uint32_t) at(cur - (size_t) i)) + (uint64_t) i;
-        lkey = h | 1ull;
-    }
-    const Slot* slots[2] = {tot >= (size_t) LONG_ORDER ? find_slot_ro(long_, lkey) : nullptr,
-                            find_slot_ro(table_, tri_key)};
-    size_t best_end = 0;
-    int best_len = 0;
-    for (size_t p = cur > 0 ? cur - 1 : 0; p >= base_n && p < cur; --p) {
+    for (int32_t t : escaped_) shadow_.extend(t, max_match_);
+    for (size_t i = boundary_ > dropped_ ? boundary_ - dropped_ : 0; i < hist_.size(); ++i)
+        shadow_.advance(quoted_, hist_[i], max_match_);
+}
+
+int SuffixDrafter::query(const int32_t* extra, size_t count, int max_k, int32_t* out, Match& best, bool& escaped) const {
+    const size_t n = hist_.size(), total = n + count;
+    if (max_k <= 0 || total + dropped_ < boundary_ + min_match_) return 0;
+    const int limit = (int) std::min<size_t>(max_match_, dropped_ + total - boundary_);
+    const auto at = [&](size_t i) { return i < n ? hist_[i] : extra[i - n]; };
+    const auto length = [&](size_t pos) {
         int len = 0;
-        while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }
-        if (p == 0) break;
+        while (len < limit && pos > (size_t) len && at(pos - 1 - len) == at(total - 1 - len)) ++len;
+        return len;
+    };
+    size_t pos = cursor_next_;
+    for (size_t i = 0; pos && i < count; ++i) pos = pos < n + i && at(pos) == extra[i] ? pos + 1 : 0;
+    if (pos && pos < total) best = {pos, length(pos)};
+    if (best.length < min_match_) {
+        best = previous_;
+        if (count) {
+            Path path = raw_.tail;
+            for (size_t i = 0; i < count; ++i) raw_.advance(path, extra[i], max_match_);
+            best = raw_.match(path);
+            // Occurrences ending inside the hypothetical extension are absent from the index.
+            for (size_t p = n + 1; p < total; ++p) {
+                const int len = length(p);
+                if (len >= std::min(limit, best.length)) best = {p, len};
+            }
+        }
+        best.length = std::min(limit, best.length);
     }
-    for (const Slot* s : slots) {
-        if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
-            if (p >= cur) continue;
-            int len = 0;
-            while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
-            if (len > best_len) { best_len = len; best_end = p; }
+    if (!escaped_.empty()) {
+        Path path = quoted_;
+        for (size_t i = 0; i < count; ++i) shadow_.advance(path, extra[i], max_match_);
+        const Match alt = shadow_.match(path);
+        if (alt.length >= std::max(LONG_ORDER, min_match_) && alt.length > best.length &&
+            alt.next < escaped_.size() && escaped_[alt.next] >= 0) {
+            escaped = true;
+            best = alt;
+            int k = 0;
+            for (size_t i = best.next; i < escaped_.size() && k < max_k && escaped_[i] >= 0; ++i) out[k++] = escaped_[i];
+            return k;
         }
     }
-    if (best_len < min_match_) return 0;
-    if (match_out) *match_out = best_len;
+    if (best.length < min_match_) return 0;
     int k = 0;
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
+    for (size_t i = best.next; i < total && k < max_k; ++i) out[k++] = at(i);
+    return k;
+}
+
+int SuffixDrafter::propose(int max_k, int32_t* out) {
+    Match best;
+    bool escaped = false;
+    const int k = query(nullptr, 0, max_k, out, best, escaped);
+    last_match_ = k ? best.length : 0;
+    cursor_next_ = k && !escaped ? best.next : 0;
+    return k;
+}
+
+int SuffixDrafter::propose_after(const int32_t* extra, size_t count, int max_k, int32_t* out, int* match_out) const {
+    Match best;
+    bool escaped = false;
+    const int k = query(extra, count, max_k, out, best, escaped);
+    if (match_out) *match_out = k ? best.length : 0;
     return k;
 }
 
