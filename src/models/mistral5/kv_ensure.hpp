@@ -5,13 +5,6 @@
 
 namespace basalt::models::mistral5 {
 
-/// Automatic copies may borrow the unbacked tail of the shared pool. With several slots, leave
-/// 64K positions for the first requests. With one slot keep the original default context.
-constexpr int64_t kv_lendable_positions(int64_t context, int slots, int64_t default_context) {
-    const int64_t first = slots == 1 ? default_context : 65536;
-    return context > first ? context - first : 0;
-}
-
 enum class KvEnsureStep {
     Shrink,
     PartialLend,
