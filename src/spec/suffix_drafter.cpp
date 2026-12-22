@@ -188,9 +188,9 @@ void SuffixDrafter::index_escaped(const int32_t* tokens, size_t n, const Bytes& 
     quoted_ = {};
     if (!bytes || !encode) return;
     // Bound token decoding, BPE work and shadow storage independently of context. Keep the newest passages.
-    constexpr size_t budget = 16384;
-    const size_t floor = n - std::min({n, capacity_, budget / 2});
-    size_t begin = n, left = budget;
+    constexpr size_t max_bytes = 96 * 1024, max_tokens = 32768;
+    const size_t floor = n - std::min({n, capacity_, max_tokens});
+    size_t begin = n, left = max_bytes;
     while (begin > floor) {
         const size_t width = bytes(tokens[begin - 1]).size();
         if (width > left) break;
@@ -199,44 +199,56 @@ void SuffixDrafter::index_escaped(const int32_t* tokens, size_t n, const Bytes& 
     }
     std::vector<int32_t> ids;
     std::string text;
+    text.reserve(max_bytes - left);
     int lines = 0;
     bool code = false;
-    for (size_t i = begin; i <= n; ++i) {
-        const auto piece = i < n ? bytes(tokens[i]) : std::string_view{};
-        if (piece.empty()) {
-            // Special tokens separate passages. The sentinel cannot be a vocabulary id.
-            ids.clear();
-            if (lines >= 2 && code && encode(text, ids) && !ids.empty() && ids.size() <= budget - escaped_.size() - (size_t) !escaped_.empty()) {
-                if (!escaped_.empty()) escaped_.push_back(-1);
-                escaped_.insert(escaped_.end(), ids.begin(), ids.end());
-                if (escaped_.size() >= budget) break;
-            }
-            text.clear();
-            lines = 0;
-            code = false;
-            continue;
-        }
-        for (unsigned char c : piece) {
-            switch (c) {
-            case '\n': text += "\\n"; ++lines; break;
-            case '\t': text += "\\t"; code = true; break;
-            case '\r': text += "\\r"; break;
-            case '\b': text += "\\b"; break;
-            case '\f': text += "\\f"; break;
-            case '"': case '\\': text += '\\'; text += (char) c; code = true; break;
-            default:
-                if (c < 32) {
-                    constexpr char hex[] = "0123456789abcdef";
-                    text += "\\u00";
-                    text += hex[c >> 4];
-                    text += hex[c & 15];
-                } else {
-                    if (c == '{' || c == '=' || c == ';' || c == '(' || c == '`') code = true;
-                    text += (char) c;
+    // Visit passages newest first so the token cap bounds stored IDs even for dense input.
+    size_t end = n;
+    while (end > begin) {
+        size_t first = end;
+        while (first > begin && !bytes(tokens[first - 1]).empty()) --first;
+        for (size_t i = first; i < end; ++i) {
+            const auto piece = bytes(tokens[i]);
+            for (unsigned char c : piece) {
+                switch (c) {
+                case '\n': text += "\\n"; ++lines; break;
+                case '\t': text += "\\t"; code = true; break;
+                case '\r': text += "\\r"; break;
+                case '\b': text += "\\b"; break;
+                case '\f': text += "\\f"; break;
+                case '"': case '\\': text += '\\'; text += (char) c; code = true; break;
+                default:
+                    if (c < 32) {
+                        constexpr char hex[] = "0123456789abcdef";
+                        text += "\\u00";
+                        text += hex[c >> 4];
+                        text += hex[c & 15];
+                    } else {
+                        if (c == '{' || c == '=' || c == ';' || c == '(' || c == '`') code = true;
+                        text += (char) c;
+                    }
                 }
             }
         }
+        ids.clear();
+        if (lines >= 2 && code && encode(text, ids) && !ids.empty()) {
+            if (!escaped_.empty()) escaped_.push_back(-1);
+            const size_t keep = std::min(ids.size(), max_tokens - escaped_.size());
+            escaped_.insert(escaped_.end(), ids.rbegin(), ids.rbegin() + keep);
+            if (escaped_.size() == max_tokens) break;
+        }
+        text.clear();
+        lines = 0;
+        code = false;
+        end = first > begin ? first - 1 : begin;
     }
+    if (escaped_.empty()) return;
+    std::reverse(escaped_.begin(), escaped_.end());
+    shadow_.states.reserve(2 * escaped_.size());
+    shadow_.edges.reserve(3 * escaped_.size());
+    size_t slots = 64;
+    while (slots < 4 * escaped_.size()) slots *= 2;
+    shadow_.table.assign(slots, 0);
     for (int32_t t : escaped_) shadow_.extend(t, max_match_);
     for (size_t i = boundary_ > dropped_ ? boundary_ - dropped_ : 0; i < hist_.size(); ++i)
         shadow_.advance(quoted_, hist_[i], max_match_);
@@ -362,16 +374,16 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         }
         return count;
     };
-    for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
+    // Require three blocks of evidence, even for short periods. A few delimited numbers
+    // can otherwise extrapolate an entire window in the middle of ordinary text.
+    for (int stride = LONG_ORDER; stride <= std::min(n / 3, max_stride); ++stride) {
+        if (end[-1] != end[-1 - stride] && end[-2] != end[-2 - stride]) continue;
         int changes = 0;
         for (int i = 1; i <= stride; ++i) {
             if (end[-i] == end[-i - stride] && end[-i] == end[-i - 2 * stride]) continue;
             if (++changes > stride / 2) break;
         }
         if (changes > stride / 2) continue;
-        // A new field can shift the entire layout by a token. A run of mismatches at
-        // the tail invalidates that stride even while the older blocks still agree.
-        if (end[-1] != end[-1 - stride] && end[-2] != end[-2 - stride]) continue;
         int k = 0;
         for (; k < cap; ++k) {
             const int32_t* col = end - stride + k % stride;

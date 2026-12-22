@@ -54,9 +54,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+    const bool independent = sl.sfx && s.sampled_lookup();
+    if (sl.sfx && most >= 2 && (lone_round || !independent || sl.sfx->has_long_match())) {
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        const bool independent = s.sampled_lookup();
         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
             std::min<int64_t>(room, sl.max_new - sl.produced), greedy,
             (sl.guard && sl.guard->on()) || sl.script_guard.on || (independent && !lone_round), independent);
