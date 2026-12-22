@@ -51,6 +51,9 @@ def engine_value(flag: dict) -> dict:
     is one value or a list of nonnegative integers."""
     if "value" not in flag:
         return {"type": "boolean"}
+    if flag.get("action") == "append":
+        item = {"type": "string", "minLength": 1, "pattern": r"^(?!--).*\S"}
+        return {"anyOf": [item, {"type": "array", "items": item, "minItems": 1}]}
     if flag.get("form") == "two":
         return {"type": "array", "items": SCALAR, "minItems": 2, "maxItems": 2}
     if flag.get("form") == "optional":
