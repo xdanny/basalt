@@ -94,6 +94,25 @@ void check_shadow() {
     d.index_escaped(spans.data(), spans.size(), bytes, encode);
     d.append(reply.data(), 18);
     check(d.propose(96, out) == k, "special ids separate passages and are never copied");
+
+    // Four files separated by control tokens, with the edited file far behind the prompt tail.
+    for (int file = 0; file < 3; ++file) {
+        spans.push_back(-1);
+        spans.insert(spans.end(), {'x', '=', '1', '\n', '\n'});
+        spans.insert(spans.end(), 9000, 'a' + file);
+    }
+    auto admit = [&] {
+        d.sync(spans.data(), spans.size());
+        d.start_reply(spans.size());
+        d.index_escaped(spans.data(), spans.size(), bytes, encode);
+        d.append(reply.data(), 18);
+    };
+    admit();
+    check(d.has_long_match() && d.propose(96, out) == k && std::equal(out, out + k, reply.begin() + 18),
+          "the first file survives three more files and a shadow hit stops at the next file");
+    spans.insert(spans.end(), 8000, 'z');
+    admit();
+    check(!d.has_long_match() && !d.propose(96, out), "a new admission evicts the old file beyond the shadow cap");
 }
 
 void unit_tests() {
@@ -137,6 +156,24 @@ void unit_tests() {
               S::lookup_rows(4, 32, 21, false, false, true) == 21, "independent target draws can verify wide copies");
         check(S::lookup_rows(4, 32, 50, false, true, true) == 4, "grammars never widen sampled copies");
         check(S::copy_budget(15, 4, 15) == 3 && S::copy_budget(15, 4, 16) == 15, "weak matches cannot probe wide");
+    }
+    {   // A short list in a sentence has a delimiter and a counter, but no sustained layout.
+        SuffixDrafter d;
+        const auto bytes = [](int32_t id) {
+            return id == 10 ? std::string_view(",") : std::string_view("0123456789").substr(id % 10, 1);
+        };
+        const auto piece = [](std::string_view s) { return s.size() == 1 ? s[0] - '0' : -1; };
+        for (int i = 0; i < 32; ++i) d.append(100 + i);
+        const int32_t list[] = {1, 10, 2, 10, 3, 10, 4};
+        d.append(list, 7);
+        int32_t out[16] = {};
+        check(!d.propose_series(d.size(), 15, out, bytes, piece), "three delimited increments cannot trigger a wide probe");
+        d.append(100); d.append(101); d.append(102);
+        check(!d.has_long_match(), "a shared round ignores short raw matches");
+        for (int i = 3; i < 8; ++i) d.append(100 + i);
+        check(d.has_long_match(), "a shared round still considers long copies");
+        d.start_reply(d.size());
+        check(!d.has_long_match(), "the previous reply cannot prime a shared lookup");
     }
     {   // Mixed cycles and ascending or descending counters, with no knowledge of the text's format.
         const std::string_view pieces[] = {"", "[", "]", "x", "y", "11", "16", "21", "26", "31", "36", "41"};

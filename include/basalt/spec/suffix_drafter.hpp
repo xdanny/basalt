@@ -78,6 +78,11 @@ public:
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
+    /// A shared round cannot widen. Skip the policy comparison for incidental short repeats.
+    bool has_long_match() const {
+        return hist_.size() + dropped_ >= boundary_ + LONG_ORDER &&
+               (previous_.length >= LONG_ORDER || quoted_.length >= LONG_ORDER);
+    }
     size_t size() const { return hist_.size(); }
 
 private:

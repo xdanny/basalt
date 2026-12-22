@@ -204,7 +204,8 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With three drafts on one card, a lone request can verify copies on already mapped
   KV pages, up to 31 drafts with one configured slot or 15 with several. Lookup also searches the JSON-escaped
-  form of recent multiline source text. The model draws each target token at its own position, accepts matching
+  form of recent multiline source text, reading up to 96 KiB or 32,768 prompt tokens and retaining at most
+  32,768 escaped tokens. The model draws each target token at its own position, accepts matching
   drafts and emits the first mismatch. Greedy requests can also extend repeating sequences and counters.
   Grammars and concurrent requests keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
