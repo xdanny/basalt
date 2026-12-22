@@ -431,6 +431,7 @@ public:
     // says so
     std::string ckpt_why{};
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
+    std::mutex encode_mu;   // the reader and shadow admission share the tokenizer's mutable BPE scratch
     basalt::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
     /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.

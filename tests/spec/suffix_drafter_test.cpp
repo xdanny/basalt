@@ -1,7 +1,10 @@
 // tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <random>
+#include <string>
 #include <cstring>
 #include <vector>
 
@@ -13,7 +16,128 @@ void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; }
 }
 
+// No cursor here. Each search starts fresh and must agree with the longest, then newest, prior suffix.
+void check_search() {
+    std::mt19937 rng(1729);
+    for (int cap : {3, 5, 8, 32, 64}) {
+        SuffixDrafter d(3, cap);
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 1600; ++i) {
+            doc.push_back((int32_t) (rng() % (i < 300 ? 1 : i < 1000 ? 2 : 5)));
+            int longest = 0, next = 0;
+            for (int p = 1; p <= i; ++p) {
+                int len = 0;
+                while (len < p && len < cap && doc[p - len - 1] == doc[i - len]) ++len;
+                if (len >= longest) { next = p; longest = len; }
+            }
+            int32_t sim[17] = {}, real[17] = {};
+            int match = 0;
+            const int k = d.propose_after(&doc.back(), 1, 17, sim, &match);
+            d.append(doc.back());
+            const int n = d.propose_after(nullptr, 0, 17, real);
+            const int want = longest >= 3 ? std::min(17, i + 1 - next) : 0;
+            if (n != want || k != want || match != (want ? longest : 0) ||
+                !std::equal(real, real + n, doc.begin() + next) || !std::equal(sim, sim + k, real)) {
+                check(false, "online and hypothetical SAM queries agree with exhaustive suffix search");
+                return;
+            }
+        }
+    }
+}
+
+void check_shadow() {
+    std::string alphabet;
+    for (int c = 0; c < 128; ++c) alphabet += (char) c;
+    auto bytes = [&](int32_t id) { return id < 0 ? std::string_view{} : std::string_view(alphabet).substr(id, 1); };
+    auto encode = [](std::string_view text, std::vector<int32_t>& ids) {
+        ids.assign(text.begin(), text.end());
+        return true;
+    };
+    const std::string raw = "def load(x):\r\n\tpath = \"a\\b\"\n\treturn path + x\n";
+    const std::string escaped = R"(def load(x):\r\n\tpath = \"a\\b\"\n\treturn path + x\n)";
+    const std::vector<int32_t> prompt(raw.begin(), raw.end()), reply(escaped.begin(), escaped.end());
+    SuffixDrafter d;
+    int32_t out[96] = {};
+    auto begin = [&] {
+        d.sync(prompt.data(), prompt.size());
+        d.start_reply(prompt.size());
+    };
+    begin();
+    d.index_escaped(prompt.data(), prompt.size(), {}, {});
+    d.append(reply.data(), 18);
+    check(!d.propose(32, out), "no tokenizer leaves only raw history");
+    begin();
+    d.index_escaped(prompt.data(), prompt.size(), bytes, [](auto, auto&) { return false; });
+    d.append(reply.data(), 18);
+    check(!d.propose(32, out), "encoder failure leaves no partial passage");
+    begin();
+    d.index_escaped(prompt.data(), prompt.size(), bytes, encode);
+    const std::string tool = R"({"path":"mod.py","content":")";
+    for (char c : tool) d.append(c);
+    int match = 0;
+    const int k = d.propose_after(reply.data(), 18, 96, out, &match);
+    check(match == 18 && k == (int) reply.size() - 18 && std::equal(out, out + k, reply.begin() + 18),
+          "JSON tool edit proposes escaped tabs, quotes, backslashes and newlines");
+    d.append(reply.data(), 18);
+    check(d.propose(96, out) == k && d.last_match() == 18 && std::equal(out, out + k, reply.begin() + 18),
+          "shadow follows accepted output and stops at the passage boundary");
+    d.append(out, 12);
+    check(d.propose(96, out) == k - 12 && d.last_match() == 30, "shadow advances once per accepted token");
+    d.reset();
+    d.append(reply.data(), 18);
+    check(!d.propose(32, out), "reset discards the shadow");
+    std::vector<int32_t> spans = prompt;
+    spans.push_back(-1);
+    spans.insert(spans.end(), {8, 9, 10, 11});
+    d.sync(spans.data(), spans.size());
+    d.start_reply(spans.size());
+    d.index_escaped(spans.data(), spans.size(), bytes, encode);
+    d.append(reply.data(), 18);
+    check(d.propose(96, out) == k, "special ids separate passages and are never copied");
+}
+
 void unit_tests() {
+    check_search();
+    check_shadow();
+    {
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 26; ++i) doc.push_back(i);
+        for (int i = 0; i < 20; ++i) {
+            for (int j = 10; j < 20; ++j) doc.push_back(j);
+            doc.push_back(300 + i);
+        }
+        for (int i = 0; i < 20; ++i) doc.push_back(i);
+        d.append(doc.data(), doc.size());
+        int32_t out[32] = {};
+        check(d.propose(4, out) == 4 && d.last_match() == 20 && out[0] == 20,
+              "an older source survives many more recent eight-token collisions");
+        d.append(999);
+        for (int i = 10; i < 20; ++i) d.append(i);
+        check(d.propose(4, out) == 4 && out[0] == 999, "the newest equal-length source wins");
+    }
+    {
+        SuffixDrafter d(3, 8, 16);
+        int32_t out[4] = {};
+        for (int i = 0; i < 10000; ++i) d.append(i % 11);
+        check(d.size() <= 32 && d.propose(4, out) == 4 && out[0] == 10000 % 11, "rollover retains a bounded recent epoch");
+        const int32_t first[] = {7, 8, 9, 10, 7, 8};
+        d.sync_and_append(first, 6, 9, nullptr);
+        d.start_reply(6);
+        check(!d.propose(4, out), "a single generated token cannot borrow match depth across admission");
+        d.append(10);
+        d.append(7);
+        check(d.propose(4, out) > 0 && d.last_match() == 3, "the generated tail clears the minimum on its own");
+        d.sync(nullptr, 0);
+        check(!d.size() && !d.propose(4, out), "sync drops both rollover epochs");
+    }
+    {
+        using S = SuffixDrafter;
+        check(S::lookup_rows(4, 16, 50, false, false, true) == 16 &&
+              S::lookup_rows(4, 32, 21, false, false, true) == 21, "independent target draws can verify wide copies");
+        check(S::lookup_rows(4, 32, 50, false, true, true) == 4, "grammars never widen sampled copies");
+        check(S::copy_budget(15, 4, 15) == 3 && S::copy_budget(15, 4, 16) == 15, "weak matches cannot probe wide");
+    }
     {   // Mixed cycles and ascending or descending counters, with no knowledge of the text's format.
         const std::string_view pieces[] = {"", "[", "]", "x", "y", "11", "16", "21", "26", "31", "36", "41"};
         auto bytes = [&](int32_t id) { return pieces[id]; };

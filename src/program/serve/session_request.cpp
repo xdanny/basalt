@@ -5,6 +5,18 @@
 
 namespace basalt::program::serve {
 
+void SessionRequest::prepare_lookup(basalt::spec::SuffixDrafter& index) {
+    index.start_reply(ids32.size());
+    if ((!from_text && !held_handle) || ppl || !runtime_.text_tokenizer_note.empty() ||
+        !runtime_.text_tokenizer.loaded() || !rt_.session().copy_drafts()) return;
+    index.index_escaped(ids32.data(), ids32.size(), [this](int32_t id) { return runtime_.token_bytes(id); },
+        [this](std::string_view text, std::vector<int32_t>& out) {
+            std::string err;
+            std::lock_guard<std::mutex> lock(runtime_.encode_mu);
+            return runtime_.text_tokenizer.encode(text, false, {{0, text.size()}}, {}, out, err);
+        });
+}
+
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     forced_ = 0;
@@ -15,8 +27,10 @@ void SessionRequest::decode_state_begin() {
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
-    if (rt_.sfx && (!in_slot || solo_req))
+    if (rt_.sfx && (!in_slot || solo_req)) {
         rt_.sfx->sync(ids32.data(), ids32.size());
+        if (runtime_.admit_slot < 0) prepare_lookup(*rt_.sfx);
+    }
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -52,9 +66,10 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
-        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
+        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || script_guard.on || (gguard && gguard->on()),
+        rt_.session().sampled_lookup());
     if (most < 2) return;
-    if (most > neural) {
+    if (most > neural && req_sp.greedy) {
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
         if (series > 0) {
             T = series + 1;
@@ -62,8 +77,10 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             return;
         }
     }
-    const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+    int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
+    if (most > neural && rt_.session().sampled_lookup())
+        k = basalt::spec::SuffixDrafter::copy_budget(k, neural, sfx_match);
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
@@ -111,7 +128,7 @@ int SessionRequest::before_window(int T, int64_t at) {
 }
 
 int32_t* SessionRequest::history_stage() {
-    // A greedy lookup can feed more rows than a neural window. Each input row needs its own penalty history.
+    // A lookup can feed more rows than a neural window. Each input row needs its own penalty history.
     history_.resize(window.size() * hist_n);
     return history_.data();
 }
@@ -264,6 +281,7 @@ void SessionRequest::slot_init(BSlot& sl) {
     sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+    prepare_lookup(*sl.sfx);
 }
 
 Flow SessionRequest::restore_image() {
