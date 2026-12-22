@@ -239,8 +239,7 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
-    b.row_kv = (const uint8_t**) a((size_t) 2 * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));   // and row_ik after it
-    b.row_ik = b.row_kv + (size_t) (g.sdsa_layers() + 1) * kBatchCap;
+    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -341,7 +340,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's segment tables";
         return false;
     }
-    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * 2 * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
+    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
@@ -501,8 +500,6 @@ bool Session::settle(int64_t pos, std::string& err) {
         }
     } else if (n < win_rows_) {
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
-    } else if (win_inplace_) {
-        // The one-row window updated gs_ in place; gs_win_ was not written.
     } else if (graphs_.empty()) {
         // Batch windows read both addresses from the segment table staged each time.
         // Once a solo graph captures them the two buffers must stay in their roles.
@@ -525,7 +522,6 @@ bool Session::settle(int64_t pos, std::string& err) {
     }
     win_pos_ = pos;
     win_rows_ = 0;
-    win_inplace_ = false;
     return true;
 }
 
