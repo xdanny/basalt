@@ -71,12 +71,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own_limit = s.window_limit(sl.p);
     const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, limit, own_limit > 0 ? own_limit : INT64_MAX});
     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
+    const int draft_most = std::min({lone_round && sl.n_dr >= s.max_window()
+                                         ? std::min(std::max(s.max_window(), s.max_verify_window()), s.max_lookup_window())
+                                         : s.max_window(),
+                                     room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
     const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
                                      : bpolicy->window(sl.dprob, sl.n_dr);
-    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
+    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, draft_most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -115,7 +119,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             if (k > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
                              sl.n_dr, sl.sbuf[0], sl.n_dr > 0 ? sl.dr[0] : -1, allow_override, !greedy)) {
                 const bool parts = greedy && is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
-                const int neural_n = std::min(sampled_req ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, most - 1);
+                const int neural_n = std::min(sampled_req ? std::min(sl.n_dr_neural, sl.n_dr) : sl.n_dr, draft_most - 1);
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
                     ? bpolicy->choose(w.T, k, w.match, sampled, parts)
                     : bpolicy->choose_window(sl.dprob, neural_n, k, w.match, sampled, sampled_req);
@@ -485,7 +489,10 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         sl.n_dr_neural = sl.n_dr;
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        const int bridge_max = std::min({std::max(s.max_window(), s.max_verify_window()) - 1,
+                                         s.max_lookup_window() - 1, (int) std::size(sl.dr),
+                                         basalt::spec::DraftPolicy::kMaxT - 1});
+        if (lone_round && sl.sfx && sl.n_dr >= 2 && sl.n_dr < bridge_max && !(sl.dprob[0] > 1.5f)) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             const basalt::kernels::SamplerParams& ssp = slot_sampling[(size_t) b];
@@ -493,9 +500,9 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             const bool allow_tail = !sampled_req ||
                                     bpolicy->window(sl.dprob, sl.n_dr_neural, /*causal=*/true) >=
                                         std::min(sl.n_dr_neural + 1, bpolicy->max_t());
-            if (joint >= 0.60 && allow_tail) {
+            if (joint >= 0.65 && allow_tail) {
                 int tail_match = 0;
-                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
+                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, bridge_max - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
                     const float q = (float) bpolicy->lookup_rate(tail_match, sampled_copies(b));
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
