@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -27,7 +28,13 @@ void check_cuda(const char* what) {
         basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+std::atomic<int> g_prompt_mode{-1};
+
+StqPromptMode default_prompt_mode() {
+    const char* env = std::getenv("BASALT_STQ_PROMPT_FP4");
+    if (env && *env && std::atoi(env) == 0) return StqPromptMode::Mxfp8All;
+    return StqPromptMode::Nvfp4All;
+}
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -527,7 +534,14 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 }  // namespace
 
 StqPromptMode stq_prompt_mode() {
-    return static_cast<StqPromptMode>(g_prompt_mode.load(std::memory_order_acquire));
+    int v = g_prompt_mode.load(std::memory_order_acquire);
+    if (v < 0) {
+        const int def = static_cast<int>(default_prompt_mode());
+        int expected = -1;
+        g_prompt_mode.compare_exchange_strong(expected, def, std::memory_order_acq_rel);
+        v = g_prompt_mode.load(std::memory_order_acquire);
+    }
+    return static_cast<StqPromptMode>(v);
 }
 
 void stq_set_prompt_mode(StqPromptMode mode) { g_prompt_mode.store((int) mode, std::memory_order_release); }
@@ -547,7 +561,8 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     validate_prompt_mat(m, M, sc);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = stq_prompt_mode();
-    if (mode == StqPromptMode::Mxfp8All) {
+    if (mode == StqPromptMode::Nvfp4All && stq_prompt_nvfp4_gemm(m, x, x_bf16, y, ld_y, M, sc, st)) return;
+    if (mode == StqPromptMode::Mxfp8All || mode == StqPromptMode::Nvfp4All) {
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
@@ -574,7 +589,9 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
         basalt::throw_invalid("stq_prompt_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+    const StqPromptMode mode = stq_prompt_mode();
+    if (mode == StqPromptMode::Nvfp4All && stq_prompt_nvfp4_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st)) return;
+    if (mode != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
         return;
     }
@@ -590,7 +607,11 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
         basalt::throw_invalid("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+    const StqPromptMode mode = stq_prompt_mode();
+    if (mode == StqPromptMode::Nvfp4All &&
+        stq_prompt_nvfp4_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st))
+        return;
+    if (mode != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
@@ -613,7 +634,11 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         gate.K > kNormHeld * kNormThreads)
         basalt::throw_invalid("stq_prompt_norm_mlp: shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+    const StqPromptMode mode = stq_prompt_mode();
+    if (mode == StqPromptMode::Nvfp4All &&
+        stq_prompt_nvfp4_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st))
+        return;
+    if (mode != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }

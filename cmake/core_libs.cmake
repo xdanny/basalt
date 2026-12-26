@@ -183,7 +183,7 @@ target_link_libraries(kernels PUBLIC core artifact kernels_tile)
 # Dense STQ-Trellis (PAIR1) decode and prompt kernels: mma tiles and block-scaled MXFP8 mma require
 # architecture-specific instructions.
 add_library(stq_dense_kernels STATIC src/kernels/cuda/stq_dense.cu src/kernels/cuda/stq_dense_ws.cu
-  src/kernels/cuda/stq_prompt.cu src/kernels/cuda/stq_prompt_mxfp8.cu)
+  src/kernels/cuda/stq_prompt.cu src/kernels/cuda/stq_prompt_mxfp8.cu src/kernels/cuda/stq_prompt_nvfp4.cu)
 set_target_properties(stq_dense_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(stq_dense_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(stq_dense_kernels PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_target})
