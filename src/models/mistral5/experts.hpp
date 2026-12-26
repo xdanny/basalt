@@ -68,6 +68,10 @@ public:
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
     /// rows). The router has already written the choices into this layer's log.
     void ring(int l, int rows, const float* x, cudaStream_t stream);
+    /// Whether in-graph PCIe UVA spillover is active for off-card RAM experts.
+    bool uva_active() const;
+    /// Launch bounded-CTA GPU MXFP4 UVA spillover on a side stream after `exq` is ready on `parent_stream`.
+    void launch_uva(int l, int rows, const void* exq, float* ex_rows, cudaStream_t parent_stream);
     /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
     /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
     bool peer() const;

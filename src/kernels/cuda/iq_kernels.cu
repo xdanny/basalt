@@ -47,6 +47,7 @@
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
 #include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
+#include "mxfp4_uva.cuh"
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
 #include "mxfp4_resident.cuh"
@@ -670,6 +671,47 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 }
 
 }  // namespace
+
+size_t native_expert_uva_scratch_bytes(int64_t cap_entries, int64_t n_ff) {
+    if (cap_entries <= 0 || n_ff <= 0) return 256;
+    const size_t ng = (size_t) (n_ff / 32);
+    const size_t hq_bytes = ((size_t) cap_entries * ng * sizeof(block_q8_1) + 255u) & ~(size_t) 255u;
+    const size_t mask_bytes = ((size_t) cap_entries * ng * sizeof(uint32_t) + 255u) & ~(size_t) 255u;
+    return hq_bytes + mask_bytes;
+}
+
+void native_expert_grouped_uva(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                               int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                               int ctas) {
+    if (cap_entries <= 0) return;
+    if (!L.colmajor_down || L.down_sectors || !mxfp4_gu_relu2_halfwarp_usable(L) || !mxfp4_down_sparse_usable(L)) {
+        basalt::log::error("basalt", "native_expert_grouped_uva: unsupported layout (n_embd=%lld, n_ff=%lld, colmajor=%d)",
+                           (long long) L.n_embd, (long long) L.n_ff, (int) L.colmajor_down);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t ng = (size_t) (L.n_ff / 32);
+    const size_t hq_bytes = ((size_t) cap_entries * ng * sizeof(block_q8_1) + 255u) & ~(size_t) 255u;
+    auto* hq = reinterpret_cast<block_q8_1*>(scratch);
+    auto* act_mask = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(scratch) + hq_bytes);
+    const auto* X = reinterpret_cast<const block_q8_1*>(x_q8_1);
+    const int up_ctas = std::max(1, ctas);
+    native_gu_relu2_uva_kernel<<<(unsigned) up_ctas, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, act_mask);
+    check("native_expert_grouped_uva/gu");
+    const int ch = sp_ch(L.n_embd);
+    const unsigned gx = (unsigned) (L.n_embd / (64 * ch));
+    const unsigned gy = std::max(1u, (unsigned) ((up_ctas + (int) gx - 1) / (int) gx));
+    const size_t smem = sp_smem_bytes((int) ng, ch);
+    if (ch == 2) {
+        native_down_colmajor_sparse_uva_kernel<2><<<dim3(gx, gy), kSpWarps * 32, smem, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
+    } else {
+        native_down_colmajor_sparse_uva_kernel<1><<<dim3(gx, gy), kSpWarps * 32, smem, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
+    }
+    check("native_expert_grouped_uva/down");
+}
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,

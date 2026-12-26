@@ -188,21 +188,122 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const unsigned long long* __restrict__ tab,
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
-                                                                const uint8_t* __restrict__ has) {
+                                                                const uint8_t* __restrict__ has, UvaSplit uva) {
     namespace bk = basalt::kernels;
     __shared__ uint32_t off_rows[kBatchCap / 32], stopped;
+    __shared__ uint32_t miss_cnt[512];
+    __shared__ int16_t m_exp[512], exp_grp[512];
+    __shared__ int32_t grp_cursor[512];
+    __shared__ uint8_t is_uva[512];
+    __shared__ int m_total;
     const int n = rows * k;
+    const bool use_uva = uva.uva_tab != nullptr && uva.pct > 0;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
+    if (use_uva) {
+        for (int e = (int) threadIdx.x; e < 512; e += kRingThreads) {
+            miss_cnt[e] = 0;
+            is_uva[e] = 0;
+            exp_grp[e] = -1;
+        }
+        if (threadIdx.x == 0) m_total = 0;
+    }
     int any = 0;
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += kRingThreads) {
-        const int e = ids[i];
-        if (e >= 0 && !tab[e] && !(has && has[e])) {   // (the peer card's pairs, where `has` says so, do not ring)
-            atomicOr(&off_rows[i / k / 32], 1u << (i / k % 32));
-            any = 1;
+    if (use_uva) {
+        for (int i = (int) threadIdx.x; i < n; i += kRingThreads) {
+            uva.mask[i] = 0;
+            const int e = ids[i];
+            if (e >= 0 && e < 512 && !tab[e] && !(has && has[e])) {
+                atomicAdd(&miss_cnt[e], 1u);
+                any = 1;
+            }
         }
+        if (!__syncthreads_or(any)) {
+            if (threadIdx.x == 0) {
+                *uva.ng = 0;
+                uva.start[0] = 0;
+                uva.start[1] = 0;
+            }
+            return;
+        }
+        for (int e = (int) threadIdx.x; e < 512; e += kRingThreads) {
+            if (miss_cnt[e] > 0) {
+                const int pos = atomicAdd(&m_total, 1);
+                m_exp[pos] = (int16_t) e;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int mt = m_total;
+            int elig = 0;
+            for (int j = 0; j < mt; ++j)
+                if (uva.uva_tab[m_exp[j]] != 0ull) ++elig;
+            int n_gpu = 0;
+            if (uva.pct >= 100) {
+                n_gpu = elig;
+            } else if (mt >= 2 && elig > 0) {
+                n_gpu = (mt * uva.pct + 50) / 100;
+                if (n_gpu < 1) n_gpu = 1;
+                if (n_gpu > elig) n_gpu = elig;
+                if (n_gpu >= mt) n_gpu = mt - 1;
+            }
+            int off = 0;
+            for (int g = 0; g < n_gpu; ++g) {
+                int best_e = -1;
+                uint32_t best_c = 0;
+                for (int j = 0; j < mt; ++j) {
+                    const int e = m_exp[j];
+                    if (is_uva[e] || uva.uva_tab[e] == 0ull) continue;
+                    const uint32_t c = miss_cnt[e];
+                    if (c > best_c || (c == best_c && (best_e < 0 || e < best_e))) {
+                        best_c = c;
+                        best_e = e;
+                    }
+                }
+                if (best_e < 0) {
+                    n_gpu = g;
+                    break;
+                }
+                is_uva[best_e] = 1;
+                exp_grp[best_e] = (int16_t) g;
+                uva.ptr[g] = uva.uva_tab[best_e];
+                uva.start[g] = off;
+                grp_cursor[g] = off;
+                off += (int) best_c;
+            }
+            uva.start[n_gpu] = off;
+            uva.start[n_gpu + 1] = off;
+            *uva.ng = n_gpu;
+        }
+        __syncthreads();
+        int any_cpu = 0;
+        for (int i = (int) threadIdx.x; i < n; i += kRingThreads) {
+            const int e = ids[i];
+            if (e >= 0 && e < 512 && is_uva[e]) {
+                uva.mask[i] = 1;
+                const int slot = atomicAdd(&grp_cursor[exp_grp[e]], 1);
+                uva.dst[slot] = i;
+                uva.tok[slot] = i / k;
+            } else if (e >= 0 && !tab[e] && !(has && has[e])) {
+                atomicOr(&off_rows[i / k / 32], 1u << (i / k % 32));
+                any_cpu = 1;
+            }
+        }
+        if (!__syncthreads_or(any_cpu)) return;
+    } else {
+        if (uva.ng && threadIdx.x == 0) {
+            *uva.ng = 0;
+            if (uva.start) uva.start[0] = uva.start[1] = 0;
+        }
+        for (int i = (int) threadIdx.x; i < n; i += kRingThreads) {
+            const int e = ids[i];
+            if (e >= 0 && !tab[e] && !(has && has[e])) {   // (the peer card's pairs, where `has` says so, do not ring)
+                atomicOr(&off_rows[i / k / 32], 1u << (i / k % 32));
+                any = 1;
+            }
+        }
+        if (!__syncthreads_or(any)) return;
     }
-    if (!__syncthreads_or(any)) return;
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
         ticket = *seq + 1;
@@ -213,9 +314,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (threadIdx.x == 32) stopped = bk::doorbell_load_acquire(&bell->abort);
     __syncthreads();
     if (stopped) return;
-    for (int i = threadIdx.x; i < n; i += kRingThreads) {
+    for (int i = (int) threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
-        ids_m[i] = has && e >= 0 && has[e] ? -1 : e;   // the peer card's pairs are not the host's
+        const bool skip = (has && e >= 0 && has[e]) || (use_uva && e >= 0 && e < 512 && is_uva[e]);
+        ids_m[i] = skip ? -1 : e;   // the peer card's and UVA pairs are not the host's
     }
     for (int r = 0; r < rows; ++r) {
         if (!(off_rows[r / 32] >> (r % 32) & 1)) continue;
@@ -236,17 +338,19 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }
 
-// Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.
+// Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's and UVA pairs stay.
 __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* __restrict__ ids,
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
                                                                  MoeBell* bell, const uint32_t* seq, int n,
-                                                                 const char* warm, size_t warm_bytes, PeerLink link) {
+                                                                 const char* warm, size_t warm_bytes, PeerLink link,
+                                                                 const uint8_t* __restrict__ uva_mask) {
     namespace bk = basalt::kernels;
     const int p = blockIdx.x;
     if (p >= n) {   // a warming block: the next weights into L2 while a pair waits on the host
         int off = 0;
-        for (int i = threadIdx.x; i < n; i += kRingThreads) off |= ids[i] >= 0 && !tab[ids[i]] && !(link.has && link.has[ids[i]]);
+        for (int i = threadIdx.x; i < n; i += kRingThreads)
+            off |= ids[i] >= 0 && !tab[ids[i]] && !(uva_mask && uva_mask[i]) && !(link.has && link.has[ids[i]]);
         if (!__syncthreads_or(off)) return;
         const size_t lines = warm_bytes / 128, per = (lines + gridDim.x - n - 1) / (gridDim.x - n);
         const size_t l0 = (size_t) (p - n) * per, l1 = l0 + per < lines ? l0 + per : lines;
@@ -254,7 +358,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
         return;
     }
     const int e = ids[p];
-    if (e < 0 || tab[e]) return;
+    if (e < 0 || tab[e] || (uva_mask && uva_mask[p])) return;
     const int peer = link.has != nullptr ? link.has[e] : 0;   // a peer card's pair (1: the link's card, 2: its second): the flag was waited for (peer_wait)
     __shared__ uint32_t taken;
     if (threadIdx.x == 0)
@@ -294,25 +398,27 @@ void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, co
 }
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has,
+              const UvaSplit& uva) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
-                                                                   peer_only ? 3u : 1u, peer_only ? nullptr : peer_has);
+                                                                   peer_only ? 3u : 1u, peer_only ? nullptr : peer_has,
+                                                                   peer_only ? UvaSplit{} : uva);
     check("moe_ring");
 }
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm, size_t warm_bytes,
-               const PeerLink& link) {
+               const PeerLink& link, const uint8_t* uva_mask) {
     if (rows <= 0) return;
     // The return buffer is shared by the layers: wait once on this stream even for a layer without peer picks, so the next
     // layer's copy cannot overwrite it while an earlier one is still in flight.
     if (link.has) peer_wait(link, stream, warm, warm_bytes);
     const int n = rows * k, warmers = warm && warm_bytes ? kWarmBlocks : 0;
     moe_merge_kernel<<<(unsigned) (n + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
-        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link);
+        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link, uva_mask);
     check("moe_merge");
 }
 

@@ -292,6 +292,13 @@ const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
     return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }
 
+const uint8_t* ExpertTier::uva_blob(int layer, int e) const {
+    if (!pinned(layer, e) || homes_.file > 0) return nullptr;
+    if ((size_t) layer < ram_allocations_.size() && ram_allocations_[(size_t) layer].allocation_pinned())
+        return blob_of(layer, e);
+    return nullptr;
+}
+
 const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
     return pinned(layer, e) ? blob_of(layer, e) : nullptr;
 }
