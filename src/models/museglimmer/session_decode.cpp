@@ -2,6 +2,8 @@
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -62,32 +64,55 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     while (N < most && r.tokens[N] == tr.tokens[N]) ++N;
     bool chain = true;   // a chain of nodes is a plain window (with whatever follows it)
     for (int t = 1; t < N && chain; ++t) chain = tr.parent[t] == t - 1;
-    if (N < 2 || chain) return false;
+    static const bool tv_enabled = []() {
+        const char* v = std::getenv("BASALT_MUSE_TREE_VERIFY");
+        if (!v || !*v) return true;
+        return std::atoi(v) != 0;
+    }();
+    const bool can_spec_tree = tv_enabled && r.sampling != nullptr && !r.sampling->greedy &&
+                               r.sampling->temperature > 0.0f && r.sampling->draw_drafts &&
+                               !r.sampling->allow_mask && !draws_.bias() && r.sampling->penalty_last_n <= 0 &&
+                               r.history_len <= 0 && ds_->tree_out != nullptr && ds_->tree_out_h != nullptr;
+    if (N < 2 || (chain && !can_spec_tree)) return false;
     const int32_t* tok = tr.tokens;
     const int32_t* par = tr.parent;
     const int32_t* dep = tr.depth;
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
-    int32_t* tab = tree_h_;
-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
-    for (int t = 0; t < N; ++t) {
-        depth[t] = dep[t];
-        pos[t] = (int32_t) (r.pos + dep[t]);
-        int32_t* row = tab + (size_t) t * kTreeSlots;
-        row[0] = (int32_t) r.pos;
-        for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
+    if (!chain) {
+        int32_t* tab = tree_h_;
+        int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
+        for (int t = 0; t < N; ++t) {
+            depth[t] = dep[t];
+            pos[t] = (int32_t) (r.pos + dep[t]);
+            int32_t* row = tab + (size_t) t * kTreeSlots;
+            row[0] = (int32_t) r.pos;
+            for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
+        }
     }
     std::string err;
-    if (!forward(tok, N, r.pos, N, err, pos, true)) {
+    if (!forward(tok, N, r.pos, N, err, chain ? nullptr : pos, !chain)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
     head_rows_ = N;
     head_logits_ = logits_;
     head_gen_ = 0;
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    const int32_t* p = draw(r, 0, N, err, stream_, chain ? nullptr : (x_->tree + (size_t) kRows * kTreeSlots));
+    if (!p) {
+        res = {model::Status::Error, "museglimmer: the pick failed"};
+        return true;
+    }
+    if (can_spec_tree) {
+        bk::tree_verify_sample(logits_, (int) V, N, ds_->tree, pick_, sampling_.temperature, sampling_.seed,
+                               sampling_.counter, ds_->tree_out, stream_);
+        if (cudaMemcpyAsync(ds_->tree_out_h, ds_->tree_out, sizeof(bk::TreeVerifyOut), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+            res = {model::Status::Error, "museglimmer: tree verify copy failed"};
+            return true;
+        }
+    }
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
@@ -95,14 +120,22 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     TreeCompact tc;
     int32_t out[kTreeNodes];
     int L = 0;
-    for (int cur = 0;;) {
-        tc.path[L] = cur;
-        out[L++] = p[cur];
-        int next = -1;
-        for (int c = cur + 1; c < N && next < 0; ++c)
-            if (par[c] == cur && tok[c] == p[cur]) next = c;
-        if (next < 0) break;
-        cur = next;
+    if (can_spec_tree) {
+        L = std::clamp((int) ds_->tree_out_h->len, 1, N);
+        for (int k = 0; k < L; ++k) {
+            tc.path[k] = ds_->tree_out_h->path[k];
+            out[k] = ds_->tree_out_h->tokens[k];
+        }
+    } else {
+        for (int cur = 0;;) {
+            tc.path[L] = cur;
+            out[L++] = p[cur];
+            int next = -1;
+            for (int c = cur + 1; c < N && next < 0; ++c)
+                if (par[c] == cur && tok[c] == p[cur]) next = c;
+            if (next < 0) break;
+            cur = next;
+        }
     }
     tc.len = L;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
