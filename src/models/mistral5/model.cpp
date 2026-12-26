@@ -80,8 +80,8 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
-    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
-    if (req.sessions <= 1 && drafts == kMaxDrafts &&
+    // A single slot drafting >= 3 MTP steps verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
+    if (req.sessions <= 1 && drafts >= 3 &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
          req.gpus.mode == program::GpuMode::Peer))
         return kSoloRows;

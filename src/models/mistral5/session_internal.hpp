@@ -105,6 +105,10 @@ struct Drafts {
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
+    int64_t pending_keys = 0;
+    bool pending_ram = false;
+    bool pending_off = false;
+    bool pending_svip = false;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -216,7 +220,7 @@ public:
     int max_lookup_window() const override {
         // A lone request can use the existing per-session records, logits, picks and logprob scratch.
         return m_.drafts() > 0 && !m_.tp2() && (m_.slots() == 1 || !m_.tier()->peer()) ? w_.R
-             : m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+             : m_.slots() == 1 && m_.drafts() >= 3 ? w_.R : max_window();
     }
     model::Result round_begin(int active) override { m_.set_round_active(active); return {}; }
     int window_limit(int64_t pos) const override {
@@ -400,6 +404,8 @@ private:
     /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
     bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
     bool history_flush(std::string& err);
+    void draft_step(int j, int64_t keys);
+    bool run_draft_step(int j, int64_t keys, bool ram, bool off, std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
