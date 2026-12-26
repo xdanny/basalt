@@ -214,16 +214,17 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     const int64_t stage_cells = kv_host_vmm ? want : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
+    const int pool_rows = session_logit_rows((int) n_sess, rows);
     const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
     const uint64_t res_b = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
-    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
+    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, pool_rows, kv_host_vmm);
     int alloc_slots = 0;
     if (kv_host_vmm) {
         if (n_sess == 1 && prompt_aliases_two(g, want, kv)) {
             alloc_slots = 0;
         } else {
             const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
-            const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
+            const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, pool_rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
             const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, 2) + res_b + conv_b;
             alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);

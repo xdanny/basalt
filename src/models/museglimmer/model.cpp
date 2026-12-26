@@ -623,18 +623,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
+    const int pool_rows = session_logit_rows((int) n_sess, verify_rows());
     const auto one_conv_with = [&](int alloc_slots) {
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
                             alloc_slots) +
-               spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
+               spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), pool_rows, kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
     if (kv_auto) {
-        const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
+        const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), pool_rows, gran);
         const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
-        const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), pool_rows);
         if (defer_embd) {   // the table leaves the card before any global layer does
             const TensorRef* t = pack_.find("token_embd.weight");
             const uint64_t table = t ? core::cuda_malloc_bytes(t->bytes) + kAutoTableSlack : 0;
@@ -653,7 +654,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             pool_spares_ = {spare + vision_extra};
         }
     }
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran, 0, -1, true, kv_host_vmm_);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), pool_rows, gran, 0, -1, true, kv_host_vmm_);
     floor_shapes_ = {floor_shape_};
     int alloc_slots = 0;
     kv_alias_prompt_ = false;
@@ -691,7 +692,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     ctx_ = want;
     floor_extras_ = {0};
     std::string mix_err;
-    assign_host_vmm_layers(pack_, want, kv_, has_drafter(), verify_rows(), gran, (int) n_sess, free_b, one_conv,
+    assign_host_vmm_layers(pack_, want, kv_, has_drafter(), pool_rows, gran, (int) n_sess, free_b, one_conv,
                            least_spare(asked, req.vision, vision_extra), req.kv_floor, kv_host_vmm_, req.kv_host_vmm_auto,
                            host_vmm_layer_, floor_shape_, floor_shapes_, floor_extras_[0], mix_err);
     if (!mix_err.empty()) return {model::Status::Error, mix_err};
@@ -881,6 +882,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
+    const int pool_rows = session_logit_rows((int) n_sess, rows);
     const std::optional<uint64_t> host_pinnable =
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
@@ -893,18 +895,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.host.pinned = pl.host_embedding;
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
-        kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
+        kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, pool_rows, gran), req.kv_floor, pl.workspace,
                                       pl.reserve, pl.conv, free_b);
         if (kv_host_vmm) {
             c.reserve = pl.reserve - vision_room(pack, req.vision, drafter) + vision_room(pack, req.vision, drafter, want);
-            c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, true);
+            c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, pool_rows, true);
         }
     }
     const auto need_with = [&](int alloc_slots) {
         const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
         return sh + c.reserve + c.kv_full;
     };
-    core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran, 0, -1, true, kv_host_vmm);
+    core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, pool_rows, gran, 0, -1, true, kv_host_vmm);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                           : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
@@ -926,7 +928,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         uint64_t extra = 0;
         const uint64_t base = shape.plan.conv(want);
         const uint64_t room = kv_host_vmm ? vision_room(pack, req.vision, drafter, want) : 0;   // in c.reserve
-        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, rows, gran, (int) n_sess, free_b, need,
+        spilled -= assign_host_vmm_layers(pack, want, kv, drafter, pool_rows, gran, (int) n_sess, free_b, need,
                                           least_spare(c.reserve - room, req.vision, room), req.kv_floor, kv_host_vmm, kv_auto,
                                           host_layer, shape, shapes, extra, p.why);
         c.kv = req.kv_floor != 0 ? shape.plan.bytes(req.kv_floor) : 0;
