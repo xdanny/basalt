@@ -22,9 +22,12 @@ struct StqDenseMat {
 
 /// Carved device scratch for dense STQ decode calls of up to R rows.
 struct StqDecodeScratch {
-    uint16_t* act_hi = nullptr;   ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
-    float* act_inv = nullptr;     ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
-    float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
+    uint16_t* act_hi = nullptr;      ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
+    float* act_inv = nullptr;        ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
+    float* inner_u = nullptr;        ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
+    float* split_partial = nullptr;  ///< [kMaxSplitK][R][max_out] fp32 CTA split-K partial sums (single-matrix)
+    uint32_t* split_tickets = nullptr;  ///< [2 * (max_out / 32)] u32 atomic arrival counters (must start at 0)
+    size_t split_tickets_n = 0;      ///< number of uint32_t entries in split_tickets
     int max_rows = 0;
     int64_t max_k = 0;
     int64_t max_out = 0;

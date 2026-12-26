@@ -617,14 +617,20 @@ void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     need_cuda(cudaEventCreate(&e0), "e0");
     need_cuda(cudaEventCreate(&e1), "e1");
 
-    // Also prepare NVFP4 wgemm baseline workspace.
+    // Also prepare NVFP4 wgemm baseline workspace (size across all benchmark shapes).
     wg::Workspace ws{};
     {
-        wg::Call c{};
-        c.fmt = wg::Format::Nvfp4;
-        c.K = 19968;
-        c.m[0].rows = 19968;
-        wg::workspace_need(c, ws.partial_floats, ws.tickets_n);
+        for (const Case& c : cases) {
+            wg::Call wc{};
+            wc.fmt = wg::Format::Nvfp4;
+            wc.K = c.K;
+            wc.m[0].rows = c.rows;
+            wc.n = 1;
+            size_t pf = 0, tn = 0;
+            wg::workspace_need(wc, pf, tn);
+            ws.partial_floats = std::max(ws.partial_floats, pf);
+            ws.tickets_n = std::max(ws.tickets_n, tn);
+        }
         if (ws.tickets_n) {
             need_cuda(cudaMalloc(&ws.partial, ws.partial_floats * 4), "ws partial");
             need_cuda(cudaMalloc(&ws.tickets, ws.tickets_n * 4), "ws tickets");
@@ -715,6 +721,7 @@ int main(int argc, char** argv) {
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     sk::StqDecodeScratch sc;
     sk::stq_decode_scratch_init(sc, sc_buf, 64, 19968, 19968);
+    if (sc.split_tickets_n) need_cuda(cudaMemset(sc.split_tickets, 0, sc.split_tickets_n * 4), "zero stq split tickets");
 
     test_all_rates(sc, st);
     test_geometries_and_t_identity(sc, st);

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -47,6 +48,29 @@ void carve_decode(Carve& c, StqDecodeScratch& s, int rows, int64_t max_k, int64_
     s.act_hi = c.take<uint16_t>((size_t) rows * (size_t) max_k);
     s.act_inv = c.take<float>((size_t) rows * (size_t) (max_k / kHad));
     s.inner_u = c.take<float>(2u * (size_t) rows * (size_t) max_out);
+    s.split_partial = c.take<float>((size_t) kMaxSplitK * (size_t) rows * (size_t) max_out);
+    s.split_tickets_n = 2u * (size_t) (max_out / 32);
+    s.split_tickets = c.take<uint32_t>(s.split_tickets_n);
+}
+
+int choose_split_k(int rows, int K, int n_mat, int sm_count) {
+    if (n_mat != 1) return 1;
+    const int pbands = rows / 32;
+    const int nb = K / kHad;
+    const int max_ks = std::min(kMaxSplitK, nb / 8);
+    if (max_ks <= 1) return 1;
+    static const int env_ks = []() {
+        const char* v = std::getenv("BASALT_STQ_SPLIT_K");
+        if (!v || !*v) return 0;
+        return std::atoi(v);
+    }();
+    if (env_ks == 1) return 1;
+    if (pbands >= sm_count * 3) return 1;
+    if (env_ks >= 2) return std::clamp(env_ks, 1, max_ks);
+    // Fit within one full 4-CTA/SM wave (e.g. 680 CTAs on 170 SMs: 208 -> ks=3 = 624, 272 -> ks=2 = 544)
+    // so split-K eliminates the sub-wave tail cliff without spilling into a partial second wave.
+    const int ks = (sm_count * 4) / pbands;
+    return std::clamp(ks, 1, max_ks);
 }
 
 void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_t max_f) {
@@ -132,8 +156,9 @@ __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool 
 // ---- Stage 2a: unified T = 1..8 band-pair (32 outputs/block, 2-stage cp.async.cg, 1 mma/band/tile, all-reg accum) ----
 
 template<class Policy>
-__device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
-                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[2][256]) {
+__device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, unsigned bz, int warp, int lane,
+                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[2][256],
+                                         int& is_last) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int n = Policy::rate_n(a, m);
@@ -142,7 +167,11 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1,
                         (m == 0) ? a.cw_mask : a.cw_mask1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
-    const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
+    const int ks = a.ks, slice = (int) bz;
+    const int sb0 = (ks > 1) ? (slice * nb) / ks : 0;
+    const int sb1 = (ks > 1) ? ((slice + 1) * nb) / ks : nb;
+    const int snb = sb1 - sb0;
+    const int b0 = sb0 + warp * snb / kDecodeWarps, b1 = sb0 + (warp + 1) * snb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
     auto issue_half = [&](int stage, int hidx) {
@@ -223,13 +252,45 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
         part[1][warp][ec1][gid + 8] = rh1[3];
     }
     __syncthreads();
-    float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
-    for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
-        const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
-        float v = part[s2][0][c][o16];
+    if (ks == 1) {
+        float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
+        for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
+            const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
+            float v = part[s2][0][c][o16];
 #pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += part[s2][w][c][o16];
-        om[(size_t) c * (size_t) a.rows + 32 * pb + o] = v;
+            for (int w = 1; w < kDecodeWarps; ++w) v += part[s2][w][c][o16];
+            om[(size_t) c * (size_t) a.rows + 32 * pb + o] = v;
+        }
+    } else {
+        const size_t slice_stride = (size_t) a.T * (size_t) a.rows;
+        float* sp = a.split_partial + (size_t) slice * slice_stride;
+        for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
+            const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
+            float v = part[s2][0][c][o16];
+#pragma unroll
+            for (int w = 1; w < kDecodeWarps; ++w) v += part[s2][w][c][o16];
+            sp[(size_t) c * (size_t) a.rows + 32 * pb + o] = v;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            is_last = (__nv_atomic_fetch_add(a.split_tickets + pb, 1u, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) ==
+                       (uint32_t) (ks - 1))
+                          ? 1
+                          : 0;
+        }
+        __syncthreads();
+        if (is_last) {
+            float* om = a.out;
+            for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
+                const int c = idx >> 5, o = idx & 31;
+                const size_t off = (size_t) c * (size_t) a.rows + 32 * pb + o;
+                float acc = __ldcg(a.split_partial + off);
+                for (int s = 1; s < ks; ++s) acc += __ldcg(a.split_partial + (size_t) s * slice_stride + off);
+                om[off] = acc;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) a.split_tickets[pb] = 0u;
+        }
     }
 }
 
@@ -237,7 +298,8 @@ template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(DenseRowsArgs a) {
     __shared__ float part[2][kDecodeWarps][8][16];        // 4 KiB
     alignas(16) __shared__ uint32_t wsmem[kDecodeWarps][2][256];   // 8 KiB
-    t8_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem);
+    __shared__ int is_last;
+    t8_stage<Policy>(a, blockIdx.x, blockIdx.z, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem, is_last);
 }
 
 // ---- Stage 3: output Hadamard-128 * svh (Store, SwiGLU, or fused SwiGLU + down input Hadamard/scale) -----------------
@@ -293,7 +355,7 @@ void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const De
     // (+50 us/layer on ffn_down). Plain launches distribute sub-wave CTAs evenly across all SMs while preserving
     // post-K-loop pdl_launch_dependents() for the following stage.
     const unsigned wave = (unsigned) current_device_sm_count() * 6u;
-    if (grd.x < wave) {
+    if (grd.x * grd.y * grd.z < wave) {
         (void) bk::pdl_consume_plain();
         kernel<<<grd, blk, 0, st>>>(a);
     } else {
@@ -307,7 +369,7 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
         check_cuda("stq_dense_ws");
         return;
     }
-    const dim3 grd((unsigned) (a.n_mat * (a.rows / 32)));
+    const dim3 grd((unsigned) (a.n_mat * (a.rows / 32)), 1u, (unsigned) a.ks);
     const dim3 blk(32 * kDecodeWarps);
     if (a.n_mat == 2 && a.n != a.n1) {
         // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
@@ -349,7 +411,7 @@ void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
     if (m.K > sc.max_k || m.rows > sc.max_out) basalt::throw_invalid("stq_dense: scratch too small");
 }
 
-DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T, const StqDecodeScratch&,
+DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T, const StqDecodeScratch& sc,
                              float* out_u, const __half* hi, const float* inv) {
     const PairRow pr = pair_row(m0.rate_n);
     const PairRow pr1 = pair_row(m1 ? m1->rate_n : m0.rate_n);
@@ -373,6 +435,11 @@ DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T
     a.mask1_1 = pair_mask1_rot3(pr1);
     a.cw_mask = pair_cw_mask(m0.window);
     a.cw_mask1 = pair_cw_mask(m1 ? m1->window : m0.window);
+    a.ks = (sc.split_partial && sc.split_tickets)
+               ? choose_split_k((int) m0.rows, (int) m0.K, a.n_mat, current_device_sm_count())
+               : 1;
+    a.split_partial = sc.split_partial;
+    a.split_tickets = sc.split_tickets;
     return a;
 }
 
