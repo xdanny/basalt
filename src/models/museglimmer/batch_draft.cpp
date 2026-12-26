@@ -7,6 +7,8 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
 
 // A pass of S blocks (tokens `tok`, positions `bpos`, R rows in all) through the embedding and the drafter's layers into the
@@ -139,10 +141,19 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
     const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
+    static const bool batch_graph_on = [] {
+        const char* v = std::getenv("BASALT_MUSE_BATCH_DRAFT_GRAPH");
+        return !v || !*v || std::atoi(v) != 0;
+    }();
     for (size_t a0 = 0; !solo && a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
         int r0[kernels::kWindowSegsMax + 1] = {};
+        bool can_graph = batch_graph_on && !m_.cut().split();
+        for (int k = 0; k < S && can_graph; ++k) {
+            const int i = act[a0 + (size_t) k].slot;
+            can_graph = can_graph_draft(ss[i]->ds_->from, pos[i], dg.window);
+        }
         for (int k = 0; k < S; ++k) {
             const int i = act[a0 + (size_t) k].slot;
             DraftState& ds = *ss[i]->ds_;
@@ -152,46 +163,103 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
             upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
-            seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
+            seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells,
+                      can_graph ? 0 : ds.from,
+                      can_graph ? (d.bpos + (size_t) r0[k] * 3) : nullptr};
         }
         const size_t end = a0 + (size_t) S;
         const int start = act[a0].row;
         const int limit = end == act.size() ? total : act[end].row;
         const int base = combine ? 0 : start;
         const int Rh = limit - base;
-        {
-            bk::PdlScope pdl(true, true);
-            draft_layers(d.tok, d.bpos, seg, S, r0, R, s);
-            // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
-            const float* rows = d.x + E;
-            if (S > 1) {
-                for (int k = 0; k < S; ++k) {
-                    const Block& b = act[a0 + (size_t) k];
-                    cudaMemcpyAsync(d.tmp + (size_t) (b.row - start) * E, d.x + (size_t) (r0[k] + 1) * E,
-                                    (size_t) b.drafts * E * 4, cudaMemcpyDeviceToDevice, s);
+        const bool do_head = !(combine && end < act.size());
+        const auto pass = [&] {
+            {
+                bk::PdlScope pdl(true, true);
+                draft_layers(d.tok, d.bpos, seg, S, r0, R, s);
+                // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
+                const float* rows = d.x + E;
+                if (S > 1) {
+                    for (int k = 0; k < S; ++k) {
+                        const Block& b = act[a0 + (size_t) k];
+                        cudaMemcpyAsync(d.tmp + (size_t) (b.row - start) * E, d.x + (size_t) (r0[k] + 1) * E,
+                                        (size_t) b.drafts * E * 4, cudaMemcpyDeviceToDevice, s);
+                    }
+                    rows = d.tmp;
                 }
-                rows = d.tmp;
+                auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
+                wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
+                if (!do_head) return;
+                draft_head(packed, Rh, s);
             }
-            auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
-            wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
-            if (combine && end < act.size()) continue;
-            draft_head(packed, Rh, s);
+            for (size_t a = combine ? 0 : a0; a < end; ++a) {
+                const Block& b = act[a];
+                DraftState& ds = *ss[b.slot]->ds_;
+                if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
+                    draft_tree(ds, d.tok, ds.anchor, B, s);
+                    continue;
+                }
+                const int row = b.row - base;
+                // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, m_.head().rows);
+                bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+                                   ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+            }
+        };
+        if (can_graph) {
+            model::GraphLru<core::CapturedGraph>::Key key;
+            const uint64_t flags = (tree ? 1ull : 0ull) | (combine ? 2ull : 0ull) | (do_head ? 4ull : 0ull);
+            key.push_back(flags);
+            key.push_back((uint64_t) B);
+            key.push_back((uint64_t) S);
+            key.push_back((uint64_t) a0);
+            key.push_back((uint64_t) start);
+            key.push_back((uint64_t) base);
+            key.push_back((uint64_t) Rh);
+            const size_t key_a0 = (combine && do_head) ? 0 : a0;
+            for (size_t a = key_a0; a < end; ++a) {
+                const Block& b = act[a];
+                const DraftState& ds = *ss[b.slot]->ds_;
+                key.push_back((uint64_t) (uintptr_t) ss[b.slot]);
+                key.push_back((uint64_t) b.drafts);
+                key.push_back((uint64_t) b.row);
+                key.push_back((uint64_t) (uintptr_t) ds.dk[0]);
+                key.push_back((uint64_t) (uintptr_t) ds.dv[0]);
+            }
+            std::string gerr;
+            if (core::CapturedGraph* g = sh.draft_batch_graphs.find(key)) {
+                if (!g->launch(s, gerr)) return {model::Status::Error, "museglimmer: draft batch graph: " + gerr};
+            } else if (uint8_t* seen = sh.draft_batch_seen.find(key); seen == nullptr) {
+                sh.draft_batch_seen.insert(std::move(key), uint8_t(model::BatchShared::kSeenOnce));
+                pass();
+            } else if (*seen == model::BatchShared::kGraphless || model::batch_capture_held().load(std::memory_order_relaxed)) {
+                pass();
+            } else {
+                core::CapturedGraph fresh;
+                bool ok = fresh.begin(s, gerr);
+                if (ok) {
+                    pass();
+                    ok = fresh.end(s, gerr) && fresh.launch(s, gerr);
+                }
+                if (ok) {
+                    sh.draft_batch_graphs.insert(std::move(key), std::move(fresh));
+                } else {
+                    (void) cudaGetLastError();
+                    *seen = model::BatchShared::kGraphless;
+                    pass();
+                }
+            }
+        } else {
+            pass();
         }
-        for (size_t a = combine ? 0 : a0; a < end; ++a) {
-            const Block& b = act[a];
-            DraftState& ds = *ss[b.slot]->ds_;
-            if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                draft_tree(ds, d.tok, ds.anchor, B, s);
-                continue;
+        if (do_head && !tree) {
+            for (size_t a = combine ? 0 : a0; a < end; ++a) {
+                const Block& b = act[a];
+                DraftState& ds = *ss[b.slot]->ds_;
+                cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
             }
-            const int row = b.row - base;
-            // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
-            bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                               ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
-            cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
-            cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
         }
     }
     if (tree) cudaMemcpyAsync(first.ds_->tree_h, first.ds_->tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);

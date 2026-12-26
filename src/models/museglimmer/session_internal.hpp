@@ -92,6 +92,8 @@ struct Shared {
     int round_slots = 1;                                                 // active slots in the current round (round_begin)
     uint64_t blog_gen = 0;                                               // bumped on every write to `blog` (guards stale wide reads)
     model::BatchShared batch;
+    model::GraphLru<core::CapturedGraph> draft_batch_graphs{32};
+    model::GraphLru<uint8_t> draft_batch_seen{64};
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
