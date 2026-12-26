@@ -99,6 +99,8 @@ struct DraftState {
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
     kernels::DraftTree* tree = nullptr;
     kernels::DraftTree* tree_h = nullptr;
+    kernels::TreeVerifyOut* tree_out = nullptr;     ///< device: GPU SpecInfer tree verification output
+    kernels::TreeVerifyOut* tree_out_h = nullptr;   ///< pinned host copy
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
