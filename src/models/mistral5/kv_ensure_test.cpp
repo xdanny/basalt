@@ -24,6 +24,13 @@ int main() {
         CHECK(kv_pair_fits_after(other, 0) == 0);
     }
 
+    CHECK(kv_lendable_positions(32768, 1, 32768) == 0);
+    CHECK(kv_lendable_positions(1048576, 1, 32768) == 1048576 - 32768);
+    CHECK(kv_lendable_positions(32768, 4, 32768) == 0);
+    CHECK(kv_lendable_positions(65536, 4, 32768) == 0);
+    CHECK(kv_lendable_positions(65537, 4, 32768) == 1);
+    CHECK(kv_lendable_positions(1048576, 4, 32768) == 1048576 - 65536);
+
     constexpr uint64_t kFloor = 1024ull << 20;
     constexpr uint64_t kPrompt = 4937ull << 20;
 
