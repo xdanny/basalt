@@ -5,6 +5,7 @@
 
 #include "basalt/core/doorbell_nap.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -43,6 +44,18 @@ struct TierExperts::Impl {
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
+    // PCIe UVA spillover for off-card Host-VMM RAM experts (zero WDDM CE packets, in-graph bounded CTAs)
+    bool uva_on = false;
+    int uva_pct = 38;
+    int uva_ctas = 24;
+    unsigned long long* d_uva_tab = nullptr;
+    unsigned long long* h_uva_tab = nullptr;
+    unsigned long long* uva_ptr = nullptr;
+    int32_t *uva_start = nullptr, *uva_ng = nullptr, *uva_dst = nullptr, *uva_tok = nullptr;
+    uint8_t* uva_mask = nullptr;   // [n_layers * pairs]
+    void* uva_scr = nullptr;
+    cudaStream_t uva_stream = nullptr;
+    cudaEvent_t uva_fork_ev = nullptr, uva_join_ev = nullptr;
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card (visit_reads: unused)
@@ -102,6 +115,13 @@ struct TierExperts::Impl {
             nap.request_stop();
             server.join();
         }
+        if (uva_fork_ev) cudaEventDestroy(uva_fork_ev);
+        if (uva_join_ev) cudaEventDestroy(uva_join_ev);
+        if (uva_stream) cudaStreamDestroy(uva_stream);
+        for (void* p : {(void*) d_uva_tab, (void*) uva_ptr, (void*) uva_start, (void*) uva_ng, (void*) uva_dst,
+                        (void*) uva_tok, (void*) uva_mask, uva_scr})
+            if (p) cudaFree(p);
+        if (h_uva_tab) cudaFreeHost(h_uva_tab);
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
@@ -263,6 +283,7 @@ struct TierExperts::Impl {
                                  (!check_ram || (ram.size() == tab_n() && seen_ram.size() == ram.size()));
         if (incremental && res == seen_res && (!check_ram || ram == seen_ram)) return true;
         bool changed = !tables;
+        bool uva_changed = !tables;
         size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
@@ -285,6 +306,12 @@ struct TierExperts::Impl {
                 if (pd) pd->set(l, e, pc, s.dev ? nullptr : s.peer);
                 peer_card[base + e] = (int8_t) pc;
                 h_tab[base + e] = t;
+                if (uva_on) {
+                    const unsigned long long ut =
+                        (t == 0 && !s.peer && l < learn_layers) ? (unsigned long long) tier->uva_blob(l, e) : 0ull;
+                    uva_changed = uva_changed || h_uva_tab[base + e] != ut;
+                    h_uva_tab[base + e] = ut;
+                }
                 const uint8_t on = t != 0 ? 1 : 0;
                 residency.update_entry(base + e, on, incremental, next_on_card);
                 on_peer[base + e] = !s.dev && s.peer;
@@ -305,6 +332,15 @@ struct TierExperts::Impl {
                                                     cudaMemcpyHostToDevice, stream);
             if (ce != cudaSuccess) {
                 err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
+                residency.fail();
+                return false;
+            }
+        }
+        if (uva_on && uva_changed) {
+            const cudaError_t ce = cudaMemcpyAsync(d_uva_tab, h_uva_tab, tab_n() * sizeof(unsigned long long),
+                                                    cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("mistral5: expert UVA tables: ") + cudaGetErrorString(ce);
                 residency.fail();
                 return false;
             }
@@ -514,6 +550,41 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
+    // Enable in-graph PCIe 5.0 UVA spillover when RAM experts are GPU-mapped via Host VMM in sparse colmajor layout.
+    if (const char* env_pct = std::getenv("BASALT_UVA_PCT")) p.uva_pct = std::clamp(std::atoi(env_pct), 0, 100);
+    if (const char* env_ctas = std::getenv("BASALT_UVA_CTAS")) p.uva_ctas = std::clamp(std::atoi(env_ctas), 4, 64);
+    const bool uva_geom = p.uva_pct > 0 && tier.peers().empty() && !tier.reads_open() && tier.sparse_down() &&
+                          !tier.fmt(0).down_sectors && g.n_latent == 768 && g.n_ff_exp == 4096 && g.n_expert == 512 &&
+                          p.learn_layers > 0;
+    bool has_any_uva = false;
+    for (int l = 0; uva_geom && !has_any_uva && l < p.learn_layers; ++l)
+        for (int e = 0; !has_any_uva && e < g.n_expert; ++e)
+            has_any_uva = tier.uva_blob(l, e) != nullptr;
+    if (has_any_uva) {
+        const size_t scr_b = kernels::native_expert_uva_scratch_bytes(p.pairs, g.n_ff_exp);
+        if (cudaMalloc(&p.d_uva_tab, tab_n * sizeof(unsigned long long)) == cudaSuccess &&
+            cudaHostAlloc((void**) &p.h_uva_tab, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) == cudaSuccess &&
+            cudaMalloc(&p.uva_ptr, (size_t) p.pairs * sizeof(unsigned long long)) == cudaSuccess &&
+            cudaMalloc(&p.uva_start, (size_t) (p.pairs + 2) * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&p.uva_ng, sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&p.uva_dst, (size_t) p.pairs * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&p.uva_tok, (size_t) p.pairs * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&p.uva_mask, (size_t) p.n_layers * (size_t) p.pairs) == cudaSuccess &&
+            cudaMalloc(&p.uva_scr, scr_b) == cudaSuccess &&
+            cudaMemset(p.uva_ng, 0, sizeof(int32_t)) == cudaSuccess &&
+            cudaMemset(p.uva_mask, 0, (size_t) p.n_layers * (size_t) p.pairs) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&p.uva_stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&p.uva_fork_ev, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&p.uva_join_ev, cudaEventDisableTiming) == cudaSuccess) {
+            std::memset(p.h_uva_tab, 0, tab_n * sizeof(unsigned long long));
+            p.uva_on = true;
+            basalt::log::info("basalt mistral5", "experts: PCIe UVA spillover active (%d%% misses, %d CTAs, %.1f MiB scratch)",
+                              p.uva_pct, p.uva_ctas, (double) scr_b / 1048576.0);
+        } else {
+            cudaGetLastError();
+            basalt::log::warn("basalt mistral5", "experts: PCIe UVA spillover skipped (scratch allocation failed)");
+        }
+    }
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, g, m.batch_rows(), why);
@@ -621,8 +692,34 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
 void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream) {
     Impl& p = *impl_;
     if (l < p.learn_layers && p.residency.all_on_card && p.tier->peers().empty()) return;
+    UvaSplit uva{};
+    if (p.uva_on && l < p.learn_layers) {
+        uva.uva_tab = p.d_uva_tab + (size_t) l * p.n_expert;
+        uva.pct = p.uva_pct;
+        uva.ptr = p.uva_ptr;
+        uva.start = p.uva_start;
+        uva.ng = p.uva_ng;
+        uva.dst = p.uva_dst;
+        uva.tok = p.uva_tok;
+        uva.mask = p.uva_mask + (size_t) l * p.pairs;
+    }
     moe_ring(choices(l, rows), rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
-             p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
+             p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr, uva);
+}
+
+bool TierExperts::uva_active() const { return impl_->uva_on && impl_->off; }
+
+void TierExperts::launch_uva(int l, int rows, const void* exq, float* ex_rows, cudaStream_t parent_stream) {
+    Impl& p = *impl_;
+    if (!p.uva_on || !p.off || l >= p.learn_layers) return;
+    cudaEventRecord(p.uva_fork_ev, parent_stream);
+    cudaStreamWaitEvent(p.uva_stream, p.uva_fork_ev, 0);
+    kernels::NativeExpertLayout L = p.layout;
+    L.colmajor_down = true;
+    L.down_sectors = false;
+    kernels::native_expert_grouped_uva(L, p.uva_ptr, p.uva_start, p.uva_ng, p.uva_dst, p.uva_tok,
+                                       (int64_t) rows * p.k, exq, p.uva_scr, ex_rows, p.uva_stream, p.uva_ctas);
+    cudaEventRecord(p.uva_join_ev, p.uva_stream);
 }
 
 bool TierExperts::peer() const { return impl_->tier->peer() != nullptr; }
@@ -641,9 +738,13 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
 void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
-    if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty())
+    if (l >= p.learn_layers || !p.residency.all_on_card || !p.tier->peers().empty()) {
+        const bool use_uva = p.uva_on && p.off && l < p.learn_layers;
         moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-                  p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+                  p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{},
+                  use_uva ? p.uva_mask + (size_t) l * p.pairs : nullptr);
+        if (use_uva) cudaStreamWaitEvent(stream, p.uva_join_ev, 0);
+    }
     if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;

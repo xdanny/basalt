@@ -152,6 +152,18 @@ void peer_take(const PeerChain& c, void* stream);
 void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
                  const int32_t* n_groups, int pairs, int width, void* stream);
 
+/// Device plan buffers for in-graph PCIe UVA spillover of off-card RAM experts (null uva_tab or pct <= 0: disabled).
+struct UvaSplit {
+    const unsigned long long* uva_tab = nullptr;
+    int pct = 0;   ///< percent of distinct misses sent to GPU UVA (0 = off, 38 = default, 100 = all UVA)
+    unsigned long long* ptr = nullptr;
+    int32_t* start = nullptr;
+    int32_t* ng = nullptr;
+    int32_t* dst = nullptr;
+    int32_t* tok = nullptr;
+    uint8_t* mask = nullptr;   ///< [pairs] 1 where pair was assigned to GPU UVA
+};
+
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
@@ -159,14 +171,14 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
 /// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
-              const uint8_t* peer_has = nullptr);
+              const uint8_t* peer_has = nullptr, const UvaSplit& uva = UvaSplit{});
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{}, const uint8_t* uva_mask = nullptr);
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
 /// to native_quantize_q8_1 followed by moe_plan.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,

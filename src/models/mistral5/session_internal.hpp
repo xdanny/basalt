@@ -400,7 +400,7 @@ private:
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
+    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, bool uva = false);
     int chunk_from() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
