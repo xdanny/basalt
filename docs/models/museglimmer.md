@@ -149,10 +149,11 @@ its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at
+so greedy output is the target's token for token. With the NVFP4 pack, a lone active greedy request at
 `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. This works on a
-single card and on a two-card split when both cards have room for the wider windows at the same layer cut.
-An STQ pack on one card checks up to 32 rows of either.
+single card (including on `--max-running > 1` servers when no other slot is active; multi-slot rounds keep the 16-row
+per-slot window) and with one slot on a two-card split when both cards have room for the wider windows at the same layer cut.
+An STQ pack on one card with one slot checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
 Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
