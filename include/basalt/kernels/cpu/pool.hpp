@@ -49,6 +49,8 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    /// optional separate up/gate blob (e.g. asymmetric IQ3_XXS cold-RAM up mirror with sparse MXFP4 down in `blob`).
+    const uint8_t* up_blob = nullptr;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the

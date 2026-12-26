@@ -613,10 +613,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
-    // once weight decode is amortized across two or more tokens.
-    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
-        iq1s_512_fits(n)) {
+    // IQ1_M and IQ3_XXS win at nt == 1 on AVX-512+BMI2 (IQ1_S already took iq1s_512_rows above); other IQ2/IQ3
+    // multi-token kernels pay off once weight decode is amortized across two or more tokens.
+    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) &&
+        (f.d_type == GGML_TYPE_IQ1_M || f.d_type == GGML_TYPE_IQ3_XXS || nt >= 2) && iq1s_512_fits(n)) {
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
