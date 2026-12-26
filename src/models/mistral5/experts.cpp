@@ -19,10 +19,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
@@ -95,6 +101,11 @@ struct TierExperts::Impl {
     float* out_dev = nullptr;
     uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
+    std::vector<uint8_t> quant_iq3;      // [rows_cap] a row with an IQ3_XXS cold-RAM pair
+    bool iq3_on = false;
+    uint8_t* iq3_buf = nullptr;
+    std::vector<const uint8_t*> iq3_up;  // [n_layers * n_expert] IQ3_XXS up-matrix mirror (null -> MXFP4)
+    std::vector<cpu::NativeFmt> iq3_fmt; // [n_layers] up=IQ3_XXS + sparse MXFP4 down
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct accepted choices
     std::vector<int32_t> acc_ids;        // [pairs] a layer's accepted choices (with multiplicity)
     std::vector<uint8_t> promo_seen;     // [n_expert] dedupes promotion claims per layer/window
@@ -131,6 +142,7 @@ struct TierExperts::Impl {
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
+        if (iq3_buf) platform::free_aligned(iq3_buf);
     }
 
     void fail(const std::string& why) {
@@ -185,12 +197,14 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
+        if (iq3_on) std::fill(quant_iq3.begin(), quant_iq3.end(), 0);
         int32_t missed[core::ExpertTier::kMaxK];
         bool reading[core::ExpertTier::kMaxK];
         int nj = 0, nm = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
+            const uint8_t* ub = iq3_on ? iq3_up[base + e] : nullptr;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 const int miss = j < 0 ? nm++ : job_miss[(size_t) j];
@@ -199,19 +213,33 @@ struct TierExperts::Impl {
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = blob[base + e];
                 job_miss[(size_t) j] = miss;
+                if (ub) {
+                    jobs[(size_t) j].up_blob = ub;
+                    jobs[(size_t) j].fmt = &iq3_fmt[(size_t) layer];
+                }
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            if (ub) {
+                job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes + 1024;
+                quant_iq3[(size_t) r] = 1;
+            } else {
+                job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+                quant[(size_t) r] = 1;
+            }
             job.out[job.nt++] = out_m + (size_t) p * width;
-            quant[(size_t) r] = 1;
         }
         if (std::string err; tier->visit_reads() && !tier->visit(layer, missed, nm, reading, err)) {
             fail(err);
             return;
         }
         const cpu::NativeFmt& f = tier->fmt(layer);
-        for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+        for (int r = 0; r < rows; ++r) {
+            if (quant[(size_t) r])
+                cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            if (iq3_on && quant_iq3[(size_t) r])
+                cpu::native_quant_act(iq3_fmt[(size_t) layer], x_m + (size_t) r * width,
+                                      acts + (size_t) r * cpu::kNativeActBytes + 1024);
+        }
         if (tier->visit_reads()) {
             finish_visit(layer, f, nj, missed, nm, reading);
         } else if (nj > 0) {
@@ -551,7 +579,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     *p.bell = MoeBell{};
     tier.settle();
     // Enable in-graph PCIe 5.0 UVA spillover when RAM experts are GPU-mapped via Host VMM in sparse colmajor layout.
-    if (const char* env_pct = std::getenv("BASALT_UVA_PCT")) p.uva_pct = std::clamp(std::atoi(env_pct), 0, 100);
+    const char* env_pct = std::getenv("BASALT_UVA_PCT");
+    if (env_pct) p.uva_pct = std::clamp(std::atoi(env_pct), 0, 100);
     if (const char* env_ctas = std::getenv("BASALT_UVA_CTAS")) p.uva_ctas = std::clamp(std::atoi(env_ctas), 4, 64);
     const bool uva_geom = p.uva_pct > 0 && tier.peers().empty() && !tier.reads_open() && tier.sparse_down() &&
                           !tier.fmt(0).down_sectors && g.n_latent == 768 && g.n_ff_exp == 4096 && g.n_expert == 512 &&
@@ -593,6 +622,126 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
+    }
+    // HOBBIT asymmetric cold-RAM IQ3_XXS CPU mirror (up projection only; VRAM, SM-UVA, and sparse down stay 100% MXFP4).
+    const bool cold_iq3_env = [] {
+        const char* v = std::getenv("BASALT_COLD_IQ3");
+        return !v || !*v || std::atoi(v) != 0;
+    }();
+    if (cold_iq3_env && p.off && tier.sparse_down() && !tier.fmt(0).down_sectors && tier.peers().empty() &&
+        !tier.reads_open() && g.n_latent == 768 && g.n_ff_exp == 4096 && p.learn_layers > 0 && cpu::cpu_avx512_ok()) {
+        uint64_t avail_phys = 0, avail_commit = 0;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            avail_phys = ms.ullAvailPhys;
+            avail_commit = ms.ullAvailPageFile;
+        }
+#else
+        avail_phys = avail_commit = platform::available_ram_bytes();
+#endif
+        const uint64_t avail = std::min(avail_phys, avail_commit);
+        constexpr uint64_t kReserve = 8ull << 30;
+        const size_t mx_up_bytes = (size_t) g.n_ff_exp * (size_t) (g.n_latent / 32) * 17u;
+        const size_t iq3_exp_bytes = (size_t) g.n_ff_exp * (size_t) (g.n_latent / 256) * 98u;
+        const uint64_t budget = avail > kReserve ? (avail - kReserve) : 0;
+        const size_t max_exps = std::min<size_t>((size_t) p.learn_layers * (size_t) g.n_expert, budget / iq3_exp_bytes);
+        const size_t per_layer = max_exps / (size_t) p.learn_layers;
+        if (per_layer >= 32) {
+            std::vector<std::pair<int, int>> picked;
+            picked.reserve((size_t) p.learn_layers * per_layer);
+            for (int l = 0; l < p.learn_layers; ++l) {
+                const size_t base = (size_t) l * (size_t) g.n_expert;
+                size_t got = 0;
+                for (int pass = 0; pass < 2 && got < per_layer; ++pass) {
+                    for (int e = 0; e < g.n_expert && got < per_layer; ++e) {
+                        const bool on_card = p.residency.on_card[base + e] != 0;
+                        if ((pass == 0) == on_card) continue;
+                        if (!tier.host_blob(l, e)) continue;
+                        picked.emplace_back(l, e);
+                        ++got;
+                    }
+                }
+            }
+            const size_t total_bytes = picked.size() * iq3_exp_bytes;
+            uint8_t* buf = total_bytes > 0 ? (uint8_t*) platform::alloc_aligned(total_bytes, 64) : nullptr;
+            uint8_t *d_mx = nullptr, *d_iq = nullptr;
+            size_t batch = 0;
+            if (buf) {
+                for (size_t b : {size_t{16}, size_t{4}, size_t{1}}) {
+                    if (cudaMalloc(&d_mx, b * mx_up_bytes) == cudaSuccess &&
+                        cudaMalloc(&d_iq, b * iq3_exp_bytes) == cudaSuccess) {
+                        batch = b;
+                        break;
+                    }
+                    if (d_mx) { cudaFree(d_mx); d_mx = nullptr; }
+                    if (d_iq) { cudaFree(d_iq); d_iq = nullptr; }
+                    (void) cudaGetLastError();
+                }
+            }
+            if (buf && batch > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                bool qok = true;
+                const int64_t blks_per_exp = (int64_t) g.n_ff_exp * (int64_t) (g.n_latent / 256);
+                for (size_t i = 0; i < picked.size() && qok; i += batch) {
+                    const size_t nb = std::min(batch, picked.size() - i);
+                    for (size_t k = 0; k < nb && qok; ++k) {
+                        const auto [l, e] = picked[i + k];
+                        const uint8_t* src = tier.host_blob(l, e) + tier.fmt(l).up_off;
+                        if (cudaMemcpy(d_mx + k * mx_up_bytes, src, mx_up_bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                            qok = false;
+                    }
+                    if (qok && !quantize_mxfp4_to_iq3_xxs(d_mx, d_iq, (int64_t) nb * blks_per_exp, nullptr))
+                        qok = false;
+                    if (qok && cudaMemcpy(buf + i * iq3_exp_bytes, d_iq, nb * iq3_exp_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                        qok = false;
+                }
+                cudaFree(d_mx);
+                cudaFree(d_iq);
+                if (qok) {
+                    p.iq3_buf = buf;
+                    p.iq3_up.assign(tab_n, nullptr);
+                    for (size_t i = 0; i < picked.size(); ++i) {
+                        const auto [l, e] = picked[i];
+                        p.iq3_up[(size_t) l * (size_t) g.n_expert + (size_t) e] = buf + i * iq3_exp_bytes;
+                    }
+                    p.iq3_fmt.resize((size_t) p.n_layers);
+                    for (int l = 0; l < p.n_layers; ++l) {
+                        cpu::NativeFmt nf = tier.fmt(l);
+                        nf.gu_type = GGML_TYPE_IQ3_XXS;
+                        nf.up_type = GGML_TYPE_IQ3_XXS;
+                        nf.gu_act = GGML_TYPE_Q8_K;
+                        nf.gu_row = nf.up_row = (size_t) (g.n_latent / 256) * 98u;
+                        nf.up_off = 0;
+                        nf.act_bytes = (size_t) (g.n_latent / 256) * 292u;
+                        p.iq3_fmt[(size_t) l] = nf;
+                    }
+                    p.quant_iq3.assign((size_t) rows_cap, 0);
+                    p.iq3_on = true;
+                    // Rebalance PCIe UVA spillover down from 38% -> 28% when IQ3_XXS accelerates the CPU pool by ~30%.
+                    if (p.uva_on && !env_pct) p.uva_pct = 28;
+                    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    basalt::log::info("basalt mistral5",
+                                      "experts: HOBBIT cold-RAM IQ3_XXS up mirror active (%zu/%d per layer, %.2f GiB RAM, "
+                                      "avail phys %.1f / commit %.1f GiB, uva=%d%%, built on GPU in %.2f s)",
+                                      per_layer, g.n_expert, (double) total_bytes / (double) (1ull << 30),
+                                      (double) avail_phys / (double) (1ull << 30),
+                                      (double) avail_commit / (double) (1ull << 30), p.uva_pct, dt);
+                } else {
+                    (void) cudaGetLastError();
+                    platform::free_aligned(buf);
+                    basalt::log::warn("basalt mistral5", "experts: HOBBIT cold-RAM IQ3_XXS mirror failed during GPU quantize; using MXFP4");
+                }
+            } else {
+                if (buf) platform::free_aligned(buf);
+                basalt::log::warn("basalt mistral5", "experts: HOBBIT cold-RAM IQ3_XXS mirror skipped (alloc failed; avail phys %.1f / commit %.1f GiB)",
+                                  (double) avail_phys / (double) (1ull << 30), (double) avail_commit / (double) (1ull << 30));
+            }
+        } else {
+            basalt::log::info("basalt mistral5", "experts: HOBBIT cold-RAM IQ3_XXS mirror skipped (avail phys %.1f / commit %.1f GiB < 8 GiB reserve)",
+                              (double) avail_phys / (double) (1ull << 30), (double) avail_commit / (double) (1ull << 30));
+        }
     }
     const uint64_t copy_blob = m.pack().experts.empty() ? 0 : m.pack().experts.back().blob_bytes;
     const bool uniform_blobs = std::all_of(m.pack().experts.begin(), m.pack().experts.end(),

@@ -538,4 +538,8 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);
 
+/// GPU MXFP4 -> IQ3_XXS quantizer for HOBBIT cold-RAM CPU mirrors: converts `n_blocks` 256-weight superblocks
+/// (8 consecutive block_mxfp4 = 136 bytes each -> 1 block_iq3_xxs = 98 bytes each).
+bool quantize_mxfp4_to_iq3_xxs(const uint8_t* d_mxfp4, uint8_t* d_iq3, int64_t n_blocks, void* stream);
+
 }  // namespace basalt::models::mistral5

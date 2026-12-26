@@ -112,7 +112,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
-    native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
+    native_gu_rows(jf, j.up_blob ? j.up_blob : j.blob, j.nact, j.nt, ff, r0, r1);
 }
 
 void ExpertPool::native_down_range(int e, int r0, int r1) {
