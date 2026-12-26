@@ -168,6 +168,9 @@ public:
     int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
     /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
     int verify_rows() const { return verify_rows_; }
+    /// Active slots in the current decode round (set by Session::round_begin).
+    int round_active() const { return round_active_; }
+    void set_round_active(int active) { round_active_ = std::max(1, active); }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
     cudaStream_t stream(int rank = 0) const { return stream_[rank]; }
@@ -323,7 +326,7 @@ private:
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
+    int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows, round_active_ = 1;
     cudaStream_t stream_[2] = {}, side_[2] = {};
     cudaEvent_t fork_ev_[2] = {}, join_ev_[2] = {};
     std::unique_ptr<PromptPath> prompt_;

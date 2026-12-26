@@ -206,11 +206,15 @@ public:
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
+        // A lone request can use the existing per-session records, logits, picks and logprob scratch.
+        return m_.drafts() > 0 && !m_.tp2() && (m_.slots() == 1 || !m_.tier()->peer()) ? w_.R
+             : m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
     }
+    model::Result round_begin(int active) override { m_.set_round_active(active); return {}; }
     int window_limit(int64_t pos) const override {
-        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
-        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+        // A shared round keeps the regular window; a lone slot uses only already mapped KV pages for extra lookup rows.
+        if (max_lookup_window() <= max_window()) return 0;
+        return m_.round_active() > 1 || pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }

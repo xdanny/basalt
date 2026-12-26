@@ -4,17 +4,9 @@
 // output quotes its input (edits, refactors, repeated code) the continuation is usually exact, and a verify pass
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
-// Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in an
-// open-addressing table, and so does every LONG_ORDER-gram in a second one: a common trigram's few slots
-// fill with recent repeats, while the longer key still finds an old source of the text being quoted. A slot holds the
-// latest position itself; only a repeated key takes an entry in older_ for the others. The tables double as the history
-// grows; appends are amortized O(1).
-// A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
-// (most recent on ties). Matches shorter than `min_match` propose nothing.
-// A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
-// the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
-// hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
-// last_match, and every rebuild of the history clears it.
+// A suffix automaton tracks the newest end of each distinct suffix up to max_match. The last insertion
+// saves its previous match, so an idle propose() needs no search. A second, optional automaton sees escaped
+// prompt text and follows the generated tokens without inserting them. Neither index retains tokenizer state.
 #pragma once
 
 #include <cstddef>
@@ -27,7 +19,6 @@ namespace basalt::spec {
 
 class SuffixDrafter {
 public:
-    static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
     /// The rows a copy may fill. A greedy, unconstrained one takes the verifier's whole width. A sampled continuation, or
@@ -55,6 +46,7 @@ public:
         return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
     }
 
+    /// At most two epochs of capacity_tokens retained. Rollover rebuilds from the newest complete epoch.
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,
                            int fill_cap = LONG_ORDER);
 
@@ -66,6 +58,14 @@ public:
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
+
+    /// Mark the boundary of the current reply, including a prompt tail still pending in a slot.
+    void start_reply(size_t prompt_tokens);
+    /// Empty bytes separate ordinary spans. The encoder treats its entire argument as plain text.
+    /// Both callbacks run synchronously, only at admission.
+    using Bytes = std::function<std::string_view(int32_t)>;
+    using Encode = std::function<bool(std::string_view, std::vector<int32_t>&)>;
+    void index_escaped(const int32_t* tokens, size_t n, const Bytes& bytes, const Encode& encode);
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     /// Idempotent: repeated calls without an append() in between return the same proposals.
@@ -85,41 +85,54 @@ public:
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
+    /// A shared round cannot widen. Skip the policy comparison for incidental short repeats.
+    bool has_long_match() const {
+        return hist_.size() + dropped_ >= boundary_ + LONG_ORDER &&
+               (previous_.length >= LONG_ORDER || quoted_.length >= LONG_ORDER);
+    }
     size_t size() const { return hist_.size(); }
 
 private:
-    struct Slot {
-        uint64_t key = 0;             // trigram hash + 1 (0 = empty)
-        uint32_t latest = 0;          // most recent end position (0 = none: the first trigram ends at 2)
-        uint32_t older = 0;           // index + 1 into older_ (0 = the key was seen once)
+    struct Match {
+        size_t next = 0;
+        int length = 0;
     };
-    Slot* find_slot(std::vector<Slot>& table, uint64_t key, bool insert);
-    const Slot* find_slot_ro(const std::vector<Slot>& table, uint64_t key) const;
-    void push(Slot* s, size_t end);
-    uint64_t key_at(size_t end) const;
-    uint64_t long_key_at(size_t end) const;
-    void grow();   // both tables twice as wide, the keys in again
+    struct Path {
+        uint32_t state = 0;
+        uint32_t length = 0;
+    };
+    struct Automaton {
+        struct State {
+            uint32_t length = 0, link = 0, first = 0, end = 0;
+        };
+        struct Edge {
+            uint32_t from = 0, to = 0, next = 0;
+            int32_t token = 0;
+        };
+        std::vector<State> states{{}};
+        std::vector<Edge> edges{{}};
+        std::vector<uint32_t> table;
+        uint32_t last = 0;
+        Path tail{};
+        void clear();
+        size_t slot(uint32_t from, int32_t token) const;
+        void add(uint32_t from, int32_t token, uint32_t to);
+        Match extend(int32_t token, uint32_t limit);
+        void advance(Path& path, int32_t token, uint32_t limit) const;
+        Match match(Path path) const { return {states[path.state].end, (int) path.length}; }
+    };
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
     void sync_prefix(const int32_t* tokens, size_t n, bool extend);
+    int query(const int32_t* extra, size_t count, int max_k, int32_t* out, Match& match, bool& escaped) const;
 
     int min_match_, max_match_, fill_cap_;
-    std::vector<int32_t> hist_;
-    static constexpr uint32_t kLongBit = 1u << 31;
-    std::vector<Slot> table_, long_;
-    struct Older {
-        uint32_t pos[WAYS - 1] = {};  // the end positions before latest, most recent first (0 = none)
-    };
-    std::vector<Older> older_;
-    std::vector<uint32_t> dirty_;   // the slots in use (long table flagged), so a reset clears only those
-    size_t mask_ = 0;
-    static constexpr size_t kFirstCap = 1u << 13;   // the tables start this wide and double with the history
-    size_t max_cap_ = 1;
-    size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
+    size_t capacity_, dropped_ = 0, boundary_ = 0;
+    std::vector<int32_t> hist_, escaped_;
+    Automaton raw_, shadow_;
+    Path quoted_{};
+    Match previous_{};
     int last_match_ = 0;
-    /// Where the last proposal read from: the index in hist_ of the next expected continuation token, advanced one
-    /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
-    /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
-    size_t cursor_next_ = 0;
+    size_t cursor_next_ = 0;   // keep following a verified source even when another match ties at max_match
 };
 
 }  // namespace basalt::spec
