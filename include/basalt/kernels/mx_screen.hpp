@@ -27,6 +27,28 @@ void mx_screen_pack_rows(const void* head_mxfp8, int n_in, int64_t n_rows, int64
 void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                     const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream);
 
+/// Top-K rescored proposal width exported by `mx_screen_sample` for exact speculative sampling (`drawn_pick`).
+constexpr int kMxScreenQMax = 16;
+
+/// Optional stochastic draw parameters for `mx_screen_sample` (device pointer, CUDA-graph-capturable).
+/// When null or `temperature <= 0`, `mx_screen_sample` executes the bit-exact greedy argmax path of `mx_screen_top1`.
+struct alignas(8) MxScreenDrawMeta {
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int32_t top_k = 0;
+    int32_t min_keep = 1;
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+};
+
+/// Like `mx_screen_top1`, with optional lossless speculative draft sampling from up to `kMxScreenQMax` rescored
+/// candidates when `draw_meta != nullptr && draw_meta->temperature > 0`. Writes proposal ids (`-1`-padded) and
+/// probabilities into `q_ids[kMxScreenQMax]` and `q_p[kMxScreenQMax]` (device pointers). Capturable.
+void mx_screen_sample(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                      const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob,
+                      const MxScreenDrawMeta* draw_meta, int step_j, int32_t* q_ids, float* q_p, void* stream);
+
 /// Per-shard top-1 + log-sum-exp partial for 2-GPU vocab-sharded draft screening (16 bytes).
 struct alignas(16) MxScreenPartial {
     int32_t id;      ///< mapped token id of shard's best exact row (or 0 if all rows masked)

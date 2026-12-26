@@ -787,7 +787,22 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
                         st);
     }
+    has_sampling_ = r.sampling != nullptr;
     sampling_ = sp;
+    if (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts &&
+        ds_.n_drawn > 0 && r.tokens != nullptr) {
+        const int lim = std::min(rows - 1, ds_.n_drawn);
+        int match = 0;
+        while (match < lim && r.tokens[1 + match] == ds_.drawn_tok[match]) ++match;
+        if (match > 0) {
+            sp.drafts = ds_.io + kMaxDrafts + 1;
+            sp.q_ids = ds_.q_ids;
+            sp.q_p = ds_.q_p;
+            sp.q_n = bk::kMxScreenQMax;
+            sp.n_drawn = match;
+        }
+    }
+    ds_.n_drawn = 0;
     if (compact) {
         *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
