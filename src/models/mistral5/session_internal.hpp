@@ -13,6 +13,7 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -94,6 +95,13 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
+    int32_t* q_ids = nullptr;   // device [kMaxDrafts][kMxScreenQMax]: proposal token ids for drawn_pick
+    float* q_p = nullptr;       // device [kMaxDrafts][kMxScreenQMax]: proposal probabilities for drawn_pick
+    kernels::MxScreenDrawMeta* draw_meta = nullptr;     // device
+    kernels::MxScreenDrawMeta* draw_meta_h = nullptr;   // pinned host
+    int32_t drawn_tok[kMaxDrafts] = {};
+    int n_drawn = 0;
+    bool pending_drawn = false;
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
@@ -560,6 +568,7 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
+    bool has_sampling_ = false;
     int head_rows_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run

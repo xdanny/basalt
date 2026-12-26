@@ -5,6 +5,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "mx_mma.cuh"
+#include "philox.cuh"
 
 #include <cuda_runtime.h>
 
@@ -96,6 +97,120 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
     if (lane == 0 && out_logprob) *out_logprob = logf(in->prob);
 }
 
+// Like mx_screen_pick_kernel, with optional stochastic draft sampling from the rescored candidates when
+// draw_meta != nullptr && draw_meta->temperature > 0. On greedy / temperature <= 0, identical bit-for-bit to
+// mx_screen_pick_kernel.
+template <bool MAPPED>
+__global__ void __launch_bounds__(64) mx_screen_sample_pick_kernel(int n_tiles, const float2* __restrict__ part,
+                                                                   const int32_t* __restrict__ map,
+                                                                   Picked* __restrict__ in, int32_t* __restrict__ out_id,
+                                                                   float* __restrict__ out_prob,
+                                                                   float* __restrict__ out_logprob,
+                                                                   const MxScreenDrawMeta* __restrict__ dm, int step_j,
+                                                                   int32_t* __restrict__ q_ids, float* __restrict__ q_p) {
+    __shared__ px::Final f;
+    __shared__ int s_id[kCap];
+    __shared__ float s_ex[kCap];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int n = in->count, tid = threadIdx.x;
+    if (tid < n) {
+        f.list[tid] = in->list[tid];
+        f.lp[tid] = in->lp[tid];
+        f.ex[tid] = in->ex[tid];
+    }
+    __syncthreads();
+    if (tid < 32 && n > 0) px::pick<MAPPED, true>(f, n, n_tiles, map, part, out_id, &in->prob);
+    __syncthreads();
+    if (dm == nullptr || q_ids == nullptr || q_p == nullptr || !(dm->temperature > 0.0f)) {
+        if (tid == 0) {
+            if (out_prob) *out_prob = in->prob;
+            if (out_logprob) *out_logprob = logf(in->prob);
+        }
+        return;
+    }
+    if (n == 0) {
+        if (tid == 0) {
+            q_ids[0] = *out_id;
+            q_p[0] = 1.0f;
+            for (int j = 1; j < kMxScreenQMax; ++j) { q_ids[j] = -1; q_p[j] = 0.0f; }
+            if (out_prob) *out_prob = in->prob;
+            if (out_logprob) *out_logprob = logf(in->prob);
+        }
+        return;
+    }
+    if (tid < n) {
+        const int my_row = f.list[tid];
+        const float my_ex = f.ex[tid];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) {
+            const float oex = f.ex[j];
+            if (oex > my_ex || (oex == my_ex && f.list[j] < my_row)) ++rank;
+        }
+        int mapped_id = my_row;
+        if constexpr (MAPPED) {
+            const int32_t mid = map[my_row];
+            mapped_id = mid < 0 ? 0 : mid;
+        }
+        s_id[rank] = mapped_id;
+        s_ex[rank] = my_ex;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int m = n < kMxScreenQMax ? n : kMxScreenQMax;
+        if (dm->top_k > 0 && dm->top_k < m) m = dm->top_k;
+        const float mx = s_ex[0];
+        const float p_max_t1 = in->prob;
+        if (dm->top_p < 1.0f && m > 1) {
+            double z1_sub = 0.0;
+            for (int j = 0; j < m; ++j) z1_sub += exp((double) s_ex[j] - (double) mx);
+            const double sum_full = p_max_t1 > 0.0f ? (1.0 / (double) p_max_t1) : z1_sub;
+            const double z1 = (dm->top_k > 0 && dm->top_k <= m) ? z1_sub : fmax(sum_full, z1_sub);
+            const double thr_p = (double) dm->top_p * z1;
+            double cum = 0.0;
+            int cut = m;
+            for (int j = 0; j < m; ++j) {
+                cum += exp((double) s_ex[j] - (double) mx);
+                if (cum >= thr_p) { cut = j + 1; break; }
+            }
+            const int mk = dm->min_keep > 1 ? dm->min_keep : 1;
+            if (cut < mk) cut = mk < m ? mk : m;
+            m = cut;
+        }
+        if (dm->min_p > 0.0f && m > 1) {
+            const float thresh = mx + logf(dm->min_p);
+            for (int j = 1; j < m; ++j)
+                if (s_ex[j] < thresh) { m = j; break; }
+        }
+        const float inv_t = 1.0f / dm->temperature;
+        const double smx = (double) (mx * inv_t);
+        double e2[kMxScreenQMax];
+        double z2 = 0.0;
+        for (int j = 0; j < m; ++j) {
+            e2[j] = exp((double) (s_ex[j] * inv_t) - smx);
+            z2 += e2[j];
+        }
+        const float u = philox_uniform(dm->seed, dm->counter + (uint64_t) step_j, kPhiloxDraft);
+        double cum = 0.0;
+        int pick_idx = m - 1;
+        bool found = false;
+        for (int j = 0; j < m; ++j) {
+            const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
+            q_ids[j] = s_id[j];
+            q_p[j] = (float) qj;
+            cum += qj;
+            if (!found && (double) u < cum) { pick_idx = j; found = true; }
+        }
+        for (int j = m; j < kMxScreenQMax; ++j) {
+            q_ids[j] = -1;
+            q_p[j] = 0.0f;
+        }
+        *out_id = s_id[pick_idx];
+        if (out_prob) *out_prob = p_max_t1;
+        if (out_logprob) *out_logprob = logf(p_max_t1);
+    }
+}
+
 // mx_screen_pick_kernel for one shard of a vocab-sharded head: the shard's MxScreenPartial (pick_partial), or an empty
 // shard's {0, -inf, -inf, 0} when every row is masked.
 template <bool MAPPED>
@@ -184,6 +299,18 @@ void launch_top1(const uint4* wq, const uint32_t* sc, const void* head, const vo
                out_logprob);
 }
 template <int N_IN, bool MAPPED>
+void launch_sample(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
+                   const int32_t* map, float2* cand, float2* part, Picked* pk, int32_t* out_id, float* out_prob,
+                   float* out_logprob, const MxScreenDrawMeta* dm, int step_j, int32_t* q_ids, float* q_p, cudaStream_t s) {
+    const int tiles = (int) px::tiles(n_rows);
+    launch_pdl(mx_screen_score_kernel<N_IN, MAPPED>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
+               (int) n_rows, map, cand, part);
+    launch_pdl(mx_screen_collect_kernel<MAPPED>, dim3(1), dim3(512), 0, s, tiles, (const float2*) cand, map, pk, out_id);
+    native_mxfp8_mmvq_rows(head, x_q8_1, n_in, pk->list, &pk->count, kCap, 1, pk->ex, s);
+    launch_pdl(mx_screen_sample_pick_kernel<MAPPED>, dim3(1), dim3(64), 0, s, tiles, (const float2*) part, map, pk, out_id,
+               out_prob, out_logprob, dm, step_j, q_ids, q_p);
+}
+template <int N_IN, bool MAPPED>
 void launch_partial(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
                     const int32_t* map, float2* cand, float2* part, Picked* pk, MxScreenPartial* out, cudaStream_t s) {
     const int tiles = (int) px::tiles(n_rows);
@@ -219,6 +346,32 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     }
 #undef MX_TOP1
     check("mx_screen_top1");
+}
+
+void mx_screen_sample(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                      const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob,
+                      const MxScreenDrawMeta* draw_meta, int step_j, int32_t* q_ids, float* q_p, void* stream) {
+    check_width(n_in, "mx_screen_sample");
+    const cudaStream_t s = (cudaStream_t) stream;
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) px::tiles(n_rows) * px::kPer;
+    Picked* pk = (Picked*) ((char*) scratch + picked_at(n_rows));
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+#define MX_SAMP(N, M) \
+    launch_sample<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, cand, part, pk, out_id, out_prob, out_logprob, \
+                        draw_meta, step_j, q_ids, q_p, s)
+    if (map) {
+        if (n_in == 2048) MX_SAMP(2048, true);
+        else if (n_in == 3072) MX_SAMP(3072, true);
+        else MX_SAMP(4096, true);
+    } else {
+        if (n_in == 2048) MX_SAMP(2048, false);
+        else if (n_in == 3072) MX_SAMP(3072, false);
+        else MX_SAMP(4096, false);
+    }
+#undef MX_SAMP
+    check("mx_screen_sample");
 }
 
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,

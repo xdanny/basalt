@@ -185,11 +185,14 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_
     d.lp_scr = need_logits ? f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab)) : nullptr;
     d.screen = need_screen ? a(bk::mx_screen_scratch_bytes(g.n_vocab)) : nullptr;
 }
-// ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
+// ... and each session's own: its chain's positions and tokens, its picks' log probabilities, and proposal buffers.
 template <class A>
 void lay_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    d.q_ids = (int32_t*) a((size_t) kMaxDrafts * bk::kMxScreenQMax * sizeof(int32_t));
+    d.q_p = (float*) a((size_t) kMaxDrafts * bk::kMxScreenQMax * sizeof(float));
+    d.draw_meta = (bk::MxScreenDrawMeta*) a(sizeof(bk::MxScreenDrawMeta));
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -503,6 +506,7 @@ bool Session::init(std::string& err) {
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
+        ds_.draw_meta_h = reinterpret_cast<bk::MxScreenDrawMeta*>((uint8_t*) h + 128);
         ds_.lp_h = (float*) h + 64;
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
@@ -532,6 +536,9 @@ bool Session::settle(int64_t pos, std::string& err) {
         batch_logits_ = nullptr;
         win_rows_ = 0;
         mtp_next_ = 0;
+        has_sampling_ = false;
+        ds_.n_drawn = 0;
+        ds_.pending_drawn = false;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
