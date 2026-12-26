@@ -82,7 +82,9 @@ struct TierExperts::Impl {
     float* out_dev = nullptr;
     uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
-    std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
+    std::vector<int32_t> uniq;           // [pairs] a layer's distinct accepted choices
+    std::vector<int32_t> acc_ids;        // [pairs] a layer's accepted choices (with multiplicity)
+    std::vector<uint8_t> promo_seen;     // [n_expert] dedupes promotion claims per layer/window
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::vector<int> job_miss;           // [pairs] a job's expert among the layer's distinct ones off the cards
@@ -372,10 +374,15 @@ struct TierExperts::Impl {
             err = std::string("choice log fence: ") + cudaGetErrorString(ce);
             return false;
         }
-        const int n = log_rows * k;
+        int kept_rows = 0;
+        for (int r = 0; r < log_rows; ++r) kept_rows += row_kept[(size_t) r] != 0;
+        if (kept_rows == 0) {
+            log_rows = 0;
+            return true;
+        }
         const bool refill = tier->reads_open();
-        tier->begin_token(log_rows);
-        int nu = 0;
+        tier->begin_token(kept_rows);
+        int nu = 0, na = 0;
         const int32_t* ids = nullptr;
         const size_t stride = log_stride(log_rows);
         const bool ok = learn_layers_ordered(
@@ -383,14 +390,20 @@ struct TierExperts::Impl {
             [&](int l) {
                 ids = h_log + (size_t) l * stride;
                 nu = 0;
-                for (int i = 0; i < n; ++i) {
-                    const int32_t e = ids[i];
-                    if (e < 0) continue;
-                    bool seen = false;
-                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
-                    if (!seen) uniq[(size_t) nu++] = e;
+                na = 0;
+                for (int r = 0; r < log_rows; ++r) {
+                    if (!row_kept[(size_t) r]) continue;
+                    const int32_t* row = ids + (size_t) r * k;
+                    for (int j = 0; j < k; ++j) {
+                        const int32_t e = row[j];
+                        if (e < 0) continue;
+                        if (na < core::ExpertTier::kMaxK) acc_ids[(size_t) na++] = e;
+                        bool seen = false;
+                        for (int m = 0; m < nu && !seen; ++m) seen = uniq[(size_t) m] == e;
+                        if (!seen) uniq[(size_t) nu++] = e;
+                    }
                 }
-                return nu > 0;
+                return na > 0;
             },
             [&](int group, std::string& e) {
                 if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) group]); ce != cudaSuccess) {
@@ -402,10 +415,19 @@ struct TierExperts::Impl {
             [&](int l, std::string& e) {
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
-                if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
+                if (!tier->lookup(l, acc_ids.data(), na, lk, e)) return false;
                 if (DecodePlan::has(log_copies, l))
-                    for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
-                if (!copies.held(l)) tier->promote(l, lk);
+                    for (int i = 0; i < lk.k; ++i) copy_hits += lk.dev[i] == nullptr;
+                if (!copies.held(l)) {
+                    std::fill(promo_seen.begin(), promo_seen.end(), (uint8_t) 0);
+                    for (int i = 0; i < lk.k; ++i) {
+                        const int ex = lk.experts[i];
+                        if (!lk.again[i] || ex < 0 || ex >= n_expert) continue;
+                        if (promo_seen[(size_t) ex]) lk.again[i] = false;
+                        else promo_seen[(size_t) ex] = 1;
+                    }
+                    tier->promote(l, lk);
+                }
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
@@ -445,6 +467,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.before.assign((size_t) p.pairs, 0);
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
+    p.acc_ids.assign((size_t) p.pairs, 0);
+    p.promo_seen.assign((size_t) g.n_expert, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
