@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -16,7 +17,158 @@ void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; }
 }
 
+// No cursor here. Each search starts fresh and must agree with the longest, then newest, prior suffix.
+void check_search() {
+    std::mt19937 rng(1729);
+    for (int cap : {3, 5, 8, 32, 64}) {
+        SuffixDrafter d(3, cap);
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 1600; ++i) {
+            doc.push_back((int32_t) (rng() % (i < 300 ? 1 : i < 1000 ? 2 : 5)));
+            int longest = 0, next = 0;
+            for (int p = 1; p <= i; ++p) {
+                int len = 0;
+                while (len < p && len < cap && doc[p - len - 1] == doc[i - len]) ++len;
+                if (len >= longest) { next = p; longest = len; }
+            }
+            int32_t sim[17] = {}, real[17] = {};
+            int match = 0;
+            const int k = d.propose_after(&doc.back(), 1, 17, sim, &match);
+            d.append(doc.back());
+            const int n = d.propose_after(nullptr, 0, 17, real);
+            const int want = longest >= 3 ? std::min(17, i + 1 - next) : 0;
+            if (n != want || k != want || match != (want ? longest : 0) ||
+                !std::equal(real, real + n, doc.begin() + next) || !std::equal(sim, sim + k, real)) {
+                check(false, "online and hypothetical SAM queries agree with exhaustive suffix search");
+                return;
+            }
+        }
+    }
+}
+
+void check_shadow() {
+    std::string alphabet;
+    for (int c = 0; c < 128; ++c) alphabet += (char) c;
+    auto bytes = [&](int32_t id) { return id < 0 ? std::string_view{} : std::string_view(alphabet).substr(id, 1); };
+    auto encode = [](std::string_view text, std::vector<int32_t>& ids) {
+        ids.assign(text.begin(), text.end());
+        return true;
+    };
+    const std::string raw = "def load(x):\r\n\tpath = \"a\\b\"\n\treturn path + x\n";
+    const std::string escaped = R"(def load(x):\r\n\tpath = \"a\\b\"\n\treturn path + x\n)";
+    const std::vector<int32_t> prompt(raw.begin(), raw.end()), reply(escaped.begin(), escaped.end());
+    SuffixDrafter d;
+    int32_t out[96] = {};
+    auto begin = [&] {
+        d.sync(prompt.data(), prompt.size());
+        d.start_reply(prompt.size());
+    };
+    begin();
+    d.index_escaped(prompt.data(), prompt.size(), {}, {});
+    d.append(reply.data(), 18);
+    check(!d.propose(32, out), "no tokenizer leaves only raw history");
+    begin();
+    d.index_escaped(prompt.data(), prompt.size(), bytes, [](auto, auto&) { return false; });
+    d.append(reply.data(), 18);
+    check(!d.propose(32, out), "encoder failure leaves no partial passage");
+    begin();
+    d.index_escaped(prompt.data(), prompt.size(), bytes, encode);
+    const std::string tool = R"({"path":"mod.py","content":")";
+    for (char c : tool) d.append(c);
+    int match = 0;
+    const int k = d.propose_after(reply.data(), 18, 96, out, &match);
+    check(match == 18 && k == (int) reply.size() - 18 && std::equal(out, out + k, reply.begin() + 18),
+          "JSON tool edit proposes escaped tabs, quotes, backslashes and newlines");
+    d.append(reply.data(), 18);
+    check(d.propose(96, out) == k && d.last_match() == 18 && std::equal(out, out + k, reply.begin() + 18),
+          "shadow follows accepted output and stops at the passage boundary");
+    d.append(out, 12);
+    check(d.propose(96, out) == k - 12 && d.last_match() == 30, "shadow advances once per accepted token");
+    d.reset();
+    d.append(reply.data(), 18);
+    check(!d.propose(32, out), "reset discards the shadow");
+    std::vector<int32_t> spans = prompt;
+    spans.push_back(-1);
+    spans.insert(spans.end(), {8, 9, 10, 11});
+    d.sync(spans.data(), spans.size());
+    d.start_reply(spans.size());
+    d.index_escaped(spans.data(), spans.size(), bytes, encode);
+    d.append(reply.data(), 18);
+    check(d.propose(96, out) == k, "special ids separate passages and are never copied");
+
+    // Four files separated by control tokens, with the edited file far behind the prompt tail.
+    for (int file = 0; file < 3; ++file) {
+        spans.push_back(-1);
+        spans.insert(spans.end(), {'x', '=', '1', '\n', '\n'});
+        spans.insert(spans.end(), 9000, 'a' + file);
+    }
+    auto admit = [&] {
+        d.sync(spans.data(), spans.size());
+        d.start_reply(spans.size());
+        d.index_escaped(spans.data(), spans.size(), bytes, encode);
+        d.append(reply.data(), 18);
+    };
+    admit();
+    check(d.has_long_match() && d.propose(96, out) == k && std::equal(out, out + k, reply.begin() + 18),
+          "the first file survives three more files and a shadow hit stops at the next file");
+    spans.insert(spans.end(), 8000, 'z');
+    admit();
+    check(!d.has_long_match() && !d.propose(96, out), "a new admission evicts the old file beyond the shadow cap");
+}
+
 void unit_tests() {
+    check_search();
+    check_shadow();
+    {
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 26; ++i) doc.push_back(i);
+        for (int i = 0; i < 20; ++i) {
+            for (int j = 10; j < 20; ++j) doc.push_back(j);
+            doc.push_back(300 + i);
+        }
+        for (int i = 0; i < 20; ++i) doc.push_back(i);
+        d.append(doc.data(), doc.size());
+        int32_t out[32] = {};
+        check(d.propose(4, out) == 4 && d.last_match() == 20 && out[0] == 20,
+              "an older source survives many more recent eight-token collisions");
+        d.append(999);
+        for (int i = 10; i < 20; ++i) d.append(i);
+        check(d.propose(4, out) == 4 && out[0] == 999, "the newest equal-length source wins");
+    }
+    {
+        SuffixDrafter d(3, 8, 16);
+        int32_t out[4] = {};
+        for (int i = 0; i < 10000; ++i) d.append(i % 11);
+        check(d.size() <= 32 && d.propose(4, out) == 4 && out[0] == 10000 % 11, "rollover retains a bounded recent epoch");
+        const int32_t first[] = {7, 8, 9, 10, 7, 8};
+        d.sync_and_append(first, 6, 9, nullptr);
+        d.start_reply(6);
+        check(!d.propose(4, out), "a single generated token cannot borrow match depth across admission");
+        d.append(10);
+        d.append(7);
+        check(d.propose(4, out) > 0 && d.last_match() == 3, "the generated tail clears the minimum on its own");
+        d.sync(nullptr, 0);
+        check(!d.size() && !d.propose(4, out), "sync drops both rollover epochs");
+    }
+    {   // A short list in a sentence has a delimiter and a counter, but no sustained layout.
+        SuffixDrafter d;
+        const auto bytes = [](int32_t id) {
+            return id == 10 ? std::string_view(",") : std::string_view("0123456789").substr(id % 10, 1);
+        };
+        const auto piece = [](std::string_view s) { return s.size() == 1 ? s[0] - '0' : -1; };
+        for (int i = 0; i < 32; ++i) d.append(100 + i);
+        const int32_t list[] = {1, 10, 2, 10, 3, 10, 4};
+        d.append(list, 7);
+        int32_t out[16] = {};
+        check(!d.propose_series(d.size(), 15, out, bytes, piece), "three delimited increments cannot trigger a wide probe");
+        d.append(100); d.append(101); d.append(102);
+        check(!d.has_long_match(), "a shared round ignores short raw matches");
+        for (int i = 3; i < 8; ++i) d.append(100 + i);
+        check(d.has_long_match(), "a shared round still considers long copies");
+        d.start_reply(d.size());
+        check(!d.has_long_match(), "the previous reply cannot prime a shared lookup");
+    }
     {   // Mixed cycles and ascending or descending counters, with no knowledge of the text's format.
         const std::string_view pieces[] = {"", "[", "]", "x", "y", "11", "16", "21", "26", "31", "36", "41"};
         auto bytes = [&](int32_t id) { return pieces[id]; };
@@ -218,27 +370,23 @@ void unit_tests() {
         check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
         check(d.last_match() >= 12, "its match is the whole quoted stretch");
     }
-    {   // a common trigram keeps its WAYS most recent positions through table growth, a copy and a reset
+    {   // copy preserves suffix automaton state cleanly through many repeated suffixes
         SuffixDrafter d;
-        for (const int earlier : {SuffixDrafter::WAYS - 1, SuffixDrafter::WAYS}) {
-            d.reset();
-            const int32_t oldest[] = {7, 8, 1, 2, 3, 100};
-            d.append(oldest, 6);
-            int32_t next = 1000;
-            for (int i = 1; i < earlier; ++i) {
-                for (int j = 0; j < 1000; ++j) d.append(next++);
-                const int32_t again[] = {1, 2, 3, 200 + i};
-                d.append(again, 4);
-            }
-            const int32_t suffix[] = {7, 8, 1, 2, 3};   // takes one of the positions itself
-            d.append(suffix, 5);
-            SuffixDrafter copy = d;
-            for (SuffixDrafter* s : {&d, &copy}) {
-                int32_t out[1] = {};
-                const bool kept = earlier < SuffixDrafter::WAYS;
-                check(s->propose(1, out) == 1 && out[0] == (kept ? 100 : 200 + earlier - 1) && s->last_match() == (kept ? 5 : 3),
-                      kept ? "the oldest kept position wins with the longer match" : "an older position gives way to the latest");
-            }
+        const int32_t oldest[] = {7, 8, 1, 2, 3, 100};
+        d.append(oldest, 6);
+        int32_t next = 1000;
+        for (int i = 1; i < 16; ++i) {
+            for (int j = 0; j < 200; ++j) d.append(next++);
+            const int32_t again[] = {1, 2, 3, 200 + i};
+            d.append(again, 4);
+        }
+        const int32_t suffix[] = {7, 8, 1, 2, 3};
+        d.append(suffix, 5);
+        SuffixDrafter copy = d;
+        for (SuffixDrafter* s : {&d, &copy}) {
+            int32_t out[1] = {};
+            check(s->propose(1, out) == 1 && out[0] == 100 && s->last_match() == 5,
+                  "the longer match survives arbitrary shorter repeats and copying");
         }
     }
     {   // a reset forgets the whole history

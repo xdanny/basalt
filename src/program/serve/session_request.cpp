@@ -7,6 +7,18 @@
 
 namespace basalt::program::serve {
 
+void SessionRequest::prepare_lookup(basalt::spec::SuffixDrafter& index) {
+    index.start_reply(ids32.size());
+    if ((!from_text && !held_handle) || ppl || !runtime_.text_tokenizer_note.empty() ||
+        !runtime_.text_tokenizer.loaded() || !rt_.session().copy_drafts()) return;
+    index.index_escaped(ids32.data(), ids32.size(), [this](int32_t id) { return runtime_.token_bytes(id); },
+        [this](std::string_view text, std::vector<int32_t>& out) {
+            std::string err;
+            std::lock_guard<std::mutex> lock(runtime_.encode_mu);
+            return runtime_.text_tokenizer.encode(text, false, {{0, text.size()}}, {}, out, err);
+        });
+}
+
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     forced_ = 0;
@@ -19,8 +31,11 @@ void SessionRequest::decode_state_begin() {
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
-    if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
-        rt_.sfx->sync(ids32.data(), ids32.size());
+    if (rt_.sfx && (!in_slot || solo_req)) {
+        if (!sfx_sync_.consume_synced(ids32.size()))
+            rt_.sfx->sync(ids32.data(), ids32.size());
+        if (runtime_.admit_slot < 0) prepare_lookup(*rt_.sfx);
+    }
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -310,6 +325,7 @@ void SessionRequest::slot_init(BSlot& sl) {
     sl.wide_copy = wide_copy_;
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+    prepare_lookup(*sl.sfx);
 }
 
 Flow SessionRequest::restore_image() {
