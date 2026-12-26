@@ -341,14 +341,17 @@ public:
             runtime_.err = r.message;
             return false;
         }
-        // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        // Hybrid drafter -> suffix continuation: when confident neural drafts re-enter verbatim prompt text after an edit,
+        // extend the window up to max_verify_window() - 1 using the suffix index.
+        const int bridge_max = std::min({std::max(max_window(), max_verify_window()) - 1,
+                                         max_lookup_window() - 1, (int) drafts_.size(),
+                                         basalt::spec::DraftPolicy::kMaxT - 1});
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 2 && n_draft_ < bridge_max && !(conf_[0] > 1.5f)) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            if (joint >= 0.60) {
+            if (joint >= 0.65) {
                 int tail_match = 0;
-                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
+                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, bridge_max - n_draft_,
                                                        drafts_.data() + n_draft_, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
                     const float q = (float) rt_.policy->lookup_rate(tail_match, sampled_copies());

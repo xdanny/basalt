@@ -25,8 +25,9 @@ void SessionRequest::decode_state_begin() {
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
-    drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
-    conf_.assign((size_t) max_window(), 0.0f);
+    const int draft_cap = std::max(max_window(), max_verify_window());
+    drafts_.assign((size_t) std::max<int64_t>(draft_cap, n - fold_p0), 0);
+    conf_.assign((size_t) draft_cap, 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
     if (rt_.sfx && (!in_slot || solo_req)) {
