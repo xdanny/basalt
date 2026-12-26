@@ -13,6 +13,7 @@
 namespace basalt::kernels::stq_detail {
 
 constexpr int kDecodeWarps = 4;
+constexpr int kMaxSplitK = 6;
 
 /// Cached SM count of the current CUDA device (lock-free, safe inside CUDA Graph capture).
 inline int current_device_sm_count() {
@@ -46,6 +47,10 @@ struct DenseRowsArgs {
     uint32_t mult1, mask0_1, mask1_1;
     // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
     uint32_t cw_mask, cw_mask1;
+    // CTA-level split-K (ks == 1 disables split-K; ks > 1 only for n_mat == 1, shape-only for T-invariance).
+    int ks;
+    float* split_partial;
+    uint32_t* split_tickets;
 };
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).

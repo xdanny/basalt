@@ -173,6 +173,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     }
     const bool ping_pong = m.kv_host_vmm() && window && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
+    if (ok && stq.split_tickets_n && cudaMemset(stq.split_tickets, 0, stq.split_tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {
         int lo = 0, hi = 0;

@@ -58,8 +58,8 @@ union Ws4Smem {
 // AHEAD: the activations of a half K-block's four tiles are read into registers a half block before their products, so a
 // warp does not wait on global memory at every tile.
 template<int G_MAX, int T_MAX, bool AHEAD, class Policy>
-__device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, unsigned by, int warp, int lane,
-                                          Ws4Smem<T_MAX>& sm) {
+__device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, unsigned by, unsigned bz, int warp,
+                                          int lane, Ws4Smem<T_MAX>& sm, int& is_last) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int tok0 = (G_MAX == 2) ? 0 : (int) by * T_MAX;
@@ -69,7 +69,11 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1,
                         (m == 0) ? a.cw_mask : a.cw_mask1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
-    const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
+    const int ks = a.ks, slice = (int) bz;
+    const int sb0 = (ks > 1) ? (slice * nb) / ks : 0;
+    const int sb1 = (ks > 1) ? ((slice + 1) * nb) / ks : nb;
+    const int snb = sb1 - sb0;
+    const int b0 = sb0 + warp * snb / kDecodeWarps, b1 = sb0 + (warp + 1) * snb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
     auto issue_half = [&](int stage, int hidx) {
@@ -177,26 +181,61 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
         }
     }
     __syncthreads();
-    float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
-    for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
-        const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
-        float v = sm.part[s2][0][c][o16];
+    if (ks == 1) {
+        float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
+        for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
+            const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
+            float v = sm.part[s2][0][c][o16];
 #pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += sm.part[s2][w][c][o16];
-        om[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v;
+            for (int w = 1; w < kDecodeWarps; ++w) v += sm.part[s2][w][c][o16];
+            om[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v;
+        }
+    } else {
+        const size_t slice_stride = (size_t) a.T * (size_t) a.rows;
+        float* sp = a.split_partial + (size_t) slice * slice_stride;
+        for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
+            const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
+            float v = sm.part[s2][0][c][o16];
+#pragma unroll
+            for (int w = 1; w < kDecodeWarps; ++w) v += sm.part[s2][w][c][o16];
+            sp[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v;
+        }
+        __syncthreads();
+        const int tile = (int) by * pbands + pb;
+        if (threadIdx.x == 0) {
+            is_last = (__nv_atomic_fetch_add(a.split_tickets + tile, 1u, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) ==
+                       (uint32_t) (ks - 1))
+                          ? 1
+                          : 0;
+        }
+        __syncthreads();
+        if (is_last) {
+            float* om = a.out;
+            for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
+                const int c = idx >> 5, o = idx & 31;
+                const size_t off = (size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o;
+                float acc = __ldcg(a.split_partial + off);
+                for (int s = 1; s < ks; ++s) acc += __ldcg(a.split_partial + (size_t) s * slice_stride + off);
+                om[off] = acc;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) a.split_tickets[tile] = 0u;
+        }
     }
 }
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws16_kernel(DenseRowsArgs a) {
     alignas(16) __shared__ Ws4Smem<16> sm;
-    ws4_stage<2, 16, true, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    __shared__ int is_last;
+    ws4_stage<2, 16, true, Policy>(a, blockIdx.x, 0u, blockIdx.z, threadIdx.x >> 5, threadIdx.x & 31, sm, is_last);
 }
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(DenseRowsArgs a) {
     alignas(16) __shared__ Ws4Smem<32> sm;
-    ws4_stage<4, 32, false, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    __shared__ int is_last;
+    ws4_stage<4, 32, false, Policy>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x >> 5, threadIdx.x & 31, sm, is_last);
 }
 
 template<class Kernel>
@@ -204,7 +243,7 @@ void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, int blk_per_sm, cudaStrea
     // Same sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
     // wave (sm_count * blk_per_sm) launch plain so all SMs receive an even share of blocks.
     const unsigned wave = (unsigned) current_device_sm_count() * (unsigned) blk_per_sm;
-    if (grd.x * grd.y < wave) {
+    if (grd.x * grd.y * grd.z < wave) {
         (void) bk::pdl_consume_plain();
         kernel<<<grd, blk, 0, st>>>(a);
     } else {
@@ -259,10 +298,10 @@ void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     const unsigned gx = (unsigned) (a.n_mat * (a.rows / 32));
     const dim3 blk(32 * kDecodeWarps);
     if (a.T <= 16) {
-        dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), blk, 4, st);
+        dispatch_ws<LaunchWs16>(a, dim3(gx, 1u, (unsigned) a.ks), blk, 4, st);
     } else {
         const unsigned gy = a.T <= 32 ? 1u : 2u;
-        dispatch_ws<LaunchWs32>(a, dim3(gx, gy), blk, 4, st);
+        dispatch_ws<LaunchWs32>(a, dim3(gx, gy, (unsigned) a.ks), blk, 4, st);
     }
 }
 
