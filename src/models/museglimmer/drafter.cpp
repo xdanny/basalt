@@ -137,7 +137,9 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
         commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s, pos_dev);
     };
     // a graph keeps the sum it was captured on: the scratch's own
-    if (graphs_drafts() && !view_ && s == stream_ && dacc == d.dacc) run_solo(commit_graphs_[n], d, n, 0, [&] { commit(d.cpos); });
+    if (!m_.cut().split() && !view_ && s == stream_ && dacc == d.dacc &&
+        (commit_graphs_[n].graph.valid() || !model::batch_capture_held().load(std::memory_order_relaxed)))
+        run_solo(commit_graphs_[n], d, n, 0, [&] { commit(d.cpos); });
     else commit(nullptr);
     note_commit(*ds_, pos, n);
 }
@@ -168,6 +170,10 @@ void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, co
 void Session::drop_draft_graphs() {
     block_graph_ = SoloGraph();
     commit_graphs_.clear();
+    if (sh_) {
+        sh_->draft_batch_graphs.clear();
+        sh_->draft_batch_seen.clear();
+    }
 }
 
 void Session::draft_reset(int64_t pos) {
