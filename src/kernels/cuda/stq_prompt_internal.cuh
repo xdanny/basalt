@@ -28,4 +28,15 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
+/// NVFP4 (mxf4nvf4) prompt paths (returns false if geometry/scratch falls back to MXFP8).
+bool stq_prompt_nvfp4_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
+                           const StqPromptScratch& sc, cudaStream_t st);
+
+bool stq_prompt_nvfp4_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, float* y_f32,
+                             uint16_t* act_h, int M, const StqPromptScratch& sc, cudaStream_t st);
+
+bool stq_prompt_nvfp4_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x,
+                          bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
+                          const StqPromptScratch& sc, cudaStream_t st);
+
 }  // namespace basalt::kernels::stq_detail

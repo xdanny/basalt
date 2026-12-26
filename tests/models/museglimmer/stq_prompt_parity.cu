@@ -509,8 +509,9 @@ void run_bench(const sk::StqPromptScratch& sc, cudaStream_t st) {
         {"ffn_down  6656x19968", 6656, 19968},
     };
     const int Ms[] = {64, 512, 2048};
-    const sk::StqPromptMode modes[] = {sk::StqPromptMode::Fp16, sk::StqPromptMode::Hybrid, sk::StqPromptMode::Mxfp8All};
-    const char* mnames[] = {"fp16->f32", "fp16->f16", "mxfp8    "};
+    const sk::StqPromptMode modes[] = {sk::StqPromptMode::Fp16, sk::StqPromptMode::Hybrid, sk::StqPromptMode::Mxfp8All,
+                                       sk::StqPromptMode::Nvfp4All};
+    const char* mnames[] = {"fp16->f32", "fp16->f16", "mxfp8    ", "nvfp4    "};
     float *d_x = nullptr, *d_y = nullptr;
     need_cuda(cudaMalloc(&d_x, (size_t) 2048 * 19968 * 4), "bench x");
     need_cuda(cudaMalloc(&d_y, (size_t) 2048 * 19968 * 4), "bench y");
@@ -527,7 +528,7 @@ void run_bench(const sk::StqPromptScratch& sc, cudaStream_t st) {
         std::printf("\n%s (n=48 / 3.0 bpw):\n", c.name);
         for (int M : Ms) {
             std::printf("  M=%4d:", M);
-            for (int mi = 0; mi < 3; ++mi) {
+            for (int mi = 0; mi < 4; ++mi) {
                 sk::stq_set_prompt_mode(modes[mi]);
                 for (int w = 0; w < 3; ++w) sk::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
                 need_cuda(cudaStreamSynchronize(st), "warm");
@@ -578,8 +579,10 @@ int main(int argc, char** argv) {
     test_all_rates(sc, st, sk::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, sk::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_all_rates(sc, st, sk::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    test_all_rates(sc, st, sk::StqPromptMode::Nvfp4All, "nvfp4", 0.16);
     test_row_and_chunk_invariance(sc, st, sk::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_row_and_chunk_invariance(sc, st, sk::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+    test_row_and_chunk_invariance(sc, st, sk::StqPromptMode::Nvfp4All, "nvfp4", 0.16);
     {   // the weight strips in the spare memory, wider than the pool's
         sk::StqPromptScratch wide = sc;
         void* spare = nullptr;
@@ -587,10 +590,12 @@ int main(int argc, char** argv) {
         need_cuda(cudaMalloc(&spare, wide.spare_bytes), "malloc spare");
         wide.spare = static_cast<uint8_t*>(spare);
         test_row_and_chunk_invariance(wide, st, sk::StqPromptMode::Mxfp8All, "mxfp8, spare strips", 0.06);
+        test_row_and_chunk_invariance(wide, st, sk::StqPromptMode::Nvfp4All, "nvfp4, spare strips", 0.16);
         cudaFree(spare);
     }
     test_prompt_mlp(sc, st, sk::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, sk::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+    test_prompt_mlp(sc, st, sk::StqPromptMode::Nvfp4All, "nvfp4", 0.26);
     test_w18_prompt(sc, st);
     test_mixed_rate_mlp(sc, st, "mxfp8 mixed-rate", 0.08);
     test_small_pool_mlp(st, "mxfp8 small pool", 0.08);

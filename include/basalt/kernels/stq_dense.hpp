@@ -55,9 +55,10 @@ enum class StqPromptMode {
     Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum)
     Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
+    Nvfp4All = 3,   ///< NVFP4 (mxf4nvf4, f32 accum) for both Attention and MLP (Hadamard-rotated, 4x TC)
 };
 
-/// Active prompt mode (defaults to Mxfp8All).
+/// Active prompt mode (defaults to Nvfp4All unless BASALT_STQ_PROMPT_FP4=0).
 StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
