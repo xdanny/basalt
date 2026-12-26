@@ -6,6 +6,7 @@
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -95,15 +96,16 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
     z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. Automatic copies can use the unbacked
-    // tail past the default context; Session::ensure returns segments as the cells map. A peer
-    // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
-    // the main card only when RAM falls short, and those placements keep the tier's lend guards),
-    // so the same lendable tail applies there; the temporary decode copies gated by
-    // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
-    // guards, so ineligible starts never touch the device.
+    // tail past the default context (or past 64K positions on a multi-slot single-card shared pool);
+    // Session::ensure returns segments as the cells map. A peer primary with roomy RAM homes is
+    // copies-only (0 main-card homes; plan_homes places on the main card only when RAM falls short,
+    // and those placements keep the tier's lend guards), so the single-slot lendable tail applies
+    // there; the temporary decode copies gated by automatic_copies stay single-card only. The VMM
+    // probe runs last, inside the slot/context guards, so ineligible starts never touch the device.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
-    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req))))
-        z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
+    const int64_t lend_pos = kv_lendable_positions(context, z.slots, kDefaultContext);
+    if (lend_pos > 0 && (automatic_copies(req) || (z.slots == 1 && peer_auto && vmm_lazy_ok(req))))
+        z.lendable = vram_row * (uint64_t) lend_pos;
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
     const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
