@@ -38,16 +38,17 @@ constexpr int prompt_grid(int64_t interval) {
 }
 
 /// A lone active DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full
-/// batch on an NVFP4 pack (including on multi-slot single-card starts, where wide lone-slot windows write head rows into
-/// Shared::blog so each slot's pooled logits stay at kRows), two blocks on a single-slot STQ pack, whose products and
-/// decode scratch grow with the rows. The neural block and the attention scratch keep their own widths.
+/// batch on an NVFP4 pack or a multi-slot single-card STQ pack (where wide lone-slot windows write head rows into
+/// Shared::blog so each slot's pooled logits stay at kRows, and StqDecodeScratch is already sized for kBatchRows), two
+/// blocks on a single-slot STQ pack, whose products and decode scratch grow with the rows. The neural block and the
+/// attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool drafting = req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
     if (!drafting || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
-    if (req.sessions > 1) return !split && !pack.has_stq ? kLookupRows : kRows;
+    if (req.sessions > 1) return !split ? kLookupRows : kRows;
     return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 /// Rows held in each session's own pooled logits buffer: a multi-slot start routes wide lone-slot windows through
