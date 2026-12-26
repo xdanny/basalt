@@ -846,6 +846,43 @@ int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
     return best * kTmBR;
 }
 
+// Wave-aware gate+up strip picker for n_mat = 2 TMA GEMMs: avoids SM tail cliffs (e.g. 2048 rows => 512 = 3*170+2
+// CTAs on 170 SMs). Strips <= kStripRows reuse sc.u_gu; wider strips carve u_gu from the tail of w_pool (zero extra
+// VRAM) when doing so strictly reduces total SM waves while keeping the dequantized weight strip L2-friendly.
+int pick_gu_strip_rows(size_t free_bytes, int K, int total, int M, bool& use_pool_u_gu) {
+    use_pool_u_gu = false;
+    const int base_fit = max_strip_rows_for(free_bytes, K, 2, std::min(total, StqPromptScratch::kStripRows));
+    if (M <= kTmMinRows || base_fit < kTmBR) return base_fit;
+    const int sms = current_device_sm_count();
+    const int tok = (M + kTmBT - 1) / kTmBT;
+    const int all = (total + kTmBR - 1) / kTmBR;
+    const auto rounds = [&](int t) { return (2 * t * tok + sms - 1) / sms; };
+    const auto w_bytes_of = [&](int strip) {
+        return align256(2u * (size_t) strip * (size_t) K) + align256(2u * (size_t) strip * (size_t) (K >> 5));
+    };
+    constexpr size_t kL2Cap = 64u << 20;
+    int best_t = 0;
+    int best_rounds = 1 << 30;
+    bool best_pool = false;
+    for (int t = 1; t <= all; ++t) {
+        const int strip = t * kTmBR;
+        const size_t wb = w_bytes_of(strip);
+        const bool need_pool = strip > StqPromptScratch::kStripRows;
+        const size_t need = need_pool ? wb + 2u * (size_t) M * (size_t) strip * sizeof(float) : wb;
+        if (need > free_bytes) break;
+        const int n = (all / t) * rounds(t) + (all % t ? rounds(all % t) : 0);
+        const bool better = n < best_rounds || (n == best_rounds && wb <= kL2Cap && (!need_pool || best_pool));
+        if (better) {
+            best_t = t;
+            best_rounds = n;
+            best_pool = need_pool;
+        }
+    }
+    if (best_t <= 0) return base_fit;
+    use_pool_u_gu = best_pool;
+    return best_t * kTmBR;
+}
+
 void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const uint8_t* a_scales,
                              uint8_t* w_pool, size_t w_pool_bytes, float* y, int64_t ld_y, int M, cudaStream_t st) {
     const int strip_max = pick_strip_rows(w_pool_bytes, (int) m.K, (int) m.rows, M);
@@ -881,22 +918,26 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
     // Strips hold both matrices whenever the pool fits 128 rows of two, so an untied mixed-rate pack
     // dequantizes gate and up into the two halves of one strip and runs a single fused n_mat = 2 GEMM.
     // Only a pool that cannot fit a 128-row strip of two matrices falls back to one matrix per strip.
+    const int F = (int) gate.rows;
     int n_mat = 2;
-    int strip_max = max_strip_rows_for(w_pool_bytes, K, 2, StqPromptScratch::kStripRows);
+    bool use_pool_u_gu = false;
+    int strip_max = pick_gu_strip_rows(w_pool_bytes, K, F, M, use_pool_u_gu);
     if (strip_max < 128) {
         n_mat = 1;
+        use_pool_u_gu = false;
         strip_max = max_strip_rows_for(w_pool_bytes, K, 1, StqPromptScratch::kStripRows);
     }
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: gate/up weight strip pool too small");
     const bool fused = gate.rate_n == up.rate_n;
-    const int F = (int) gate.rows;
     const size_t codes_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) K);
+    const size_t scales_max = align256((size_t) n_mat * (size_t) strip_max * (size_t) (K >> 5));
     uint8_t* w_codes = w_pool;
     uint8_t* w_scales = w_pool + codes_max;
+    float* u_gu_base = use_pool_u_gu ? reinterpret_cast<float*>(w_scales + scales_max) : sc.u_gu;
     for (int f0 = 0; f0 < F; f0 += strip_max) {
         const int strip = std::min(strip_max, F - f0);
-        float* g_out = sc.u_gu;
-        float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
+        float* g_out = u_gu_base;
+        float* u_out = u_gu_base + (size_t) M * (size_t) strip;
         if (n_mat == 2) {
             if (fused) {
                 launch_dequant(gate, &up, w_codes, w_scales, f0, strip, 0, 2, st);
@@ -906,7 +947,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
                 launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 2, st);
                 launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, 1, 2, st);
             }
-            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, 0, 2 * M, st);
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, u_gu_base, strip, K, M, f0, strip, 2, 0, 2 * M, st);
         } else {
             launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, 0, 1, st);
             launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, 0, 2 * M, st);
