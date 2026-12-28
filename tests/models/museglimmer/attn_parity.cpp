@@ -94,7 +94,7 @@ void split_groups(const mg::Attn& full, int64_t first, int n, const std::vector<
 
 
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
-         mg::KvType type = mg::KvType::F16, bool decode = false) {
+         mg::KvType type = mg::KvType::F16, bool decode = false, int ref_step = 7) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -215,7 +215,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     double max_err = 0, sum_sq = 0, ref_sq = 0;
     double max_relative = 0, worst_ref = 0, worst_out = 0;
     std::vector<double> s;
-    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
+    for (int r = 0; r < rows; r = r + ref_step < rows || r == rows - 1 ? r + ref_step : rows - 1) {
         const int64_t p = pos0 + r, lo = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
         for (int h = 0; h < H; ++h) {
             const int kh = h / G;
@@ -277,6 +277,12 @@ int main() {
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     run("int8, global, expanded planes", 0, 4352, 4096, 160, 0.25, mg::KvType::I8);
+    int sms = 1;
+    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    const int tail_rows = 6 * (sms / 2 * 2) + 1;   // a position past whole 12-position waves on this card
+    if (tail_rows < 4096)
+        run("int8, global, expanded planes with a tail wave", 0, 4096, 4096 - tail_rows, tail_rows, 0.25,
+            mg::KvType::I8, false, tail_rows / 8);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
