@@ -228,6 +228,8 @@ Session::~Session() {
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
     if (pipe_ev_) cudaEventDestroy(pipe_ev_);
+    for (cudaEvent_t e : cap_ev_)
+        if (e) cudaEventDestroy(e);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -351,6 +353,9 @@ bool Session::init(std::string& err) {
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;
+    if (m_.tree_nodes_auto())   // timing events for the auto cap controller (elapsed time needs timing enabled)
+        for (cudaEvent_t& e : cap_ev_)
+            if (ok && cudaEventCreate(&e) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
