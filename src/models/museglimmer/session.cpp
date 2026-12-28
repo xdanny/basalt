@@ -103,7 +103,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 }  // namespace
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
-                      int kv_stage_slots, bool text_split) {
+                      int kv_stage_slots, bool text_split, bool split) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
@@ -122,7 +122,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -142,7 +142,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     Shared s;
     lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Later, false, has_stq, mx8,
                kv_stage_bytes, kv_stage_slots);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8));
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8, 0, true));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& err) {

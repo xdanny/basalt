@@ -293,12 +293,12 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split) {
+                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split, split) + 256 * kMiB;
 }
 
 bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
@@ -378,7 +378,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
-        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0);
+        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0, true);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
     }
     // `auto` on one card starts as `--kv-resident 0`, every cell in VRAM; the free memory measured beside the placed weights
@@ -490,13 +490,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
         const int64_t stage_cells = kv_host_vmm_ ? want : 0;
-        vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
+        vision_extra = vision_room(pack_, true, has_drafter(), stage_cells, cut_.split());
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
                           "the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB);
+                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8, 0, cut_.split()) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -816,14 +816,14 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
 // what they leave.
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells) {
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells, bool split) {
     if (!vision) return 0;
     vision::Geometry vg;
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
     const uint64_t region = vision::region_bytes(vg);
-    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8);
+    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8, 0, split);
     return region > lent ? region - lent : 0;
 }
 

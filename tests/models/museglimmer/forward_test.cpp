@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
         synthetic.mx8 = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
+        const uint64_t pp_split = mg::PromptPath::bytes(g, true, false, 0, false, 0, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
         const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide);
         const uint64_t att_short = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
@@ -92,9 +93,11 @@ int main(int argc, char** argv) {
               "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
-        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
+        check(pp_off < pp_split && (pp_split - pp_off) > (190ull << 20),
               "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
-        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
+        check(pp_off < pp_on && pp_on + (100ull << 20) < pp_split,
+              "on one card the drafter's matrix, workspace and activation sit in the attention's rows");
+        check(att_off < att_on && att_on - att_off > pp_on - pp_off,
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
