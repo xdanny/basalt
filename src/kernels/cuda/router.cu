@@ -23,6 +23,7 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router_gate.cuh"
 #include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
 
@@ -254,15 +255,6 @@ router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gat
                                         (int) blockIdx.y, logits, red);
 }
 
-__device__ __forceinline__ float sqrt_softplus(float x) {
-    const float sp = x > 20.f ? x : logf(1.f + expf(x));
-    return sqrtf(sp);
-}
-
-__device__ __forceinline__ float score(float x, int gate) {
-    return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
-}
-
 // Shared memory of one token's selection.
 struct SelectScratch {
     float wmax[kMaxExpert / 32];   // each warp's largest biased score
@@ -292,7 +284,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = kSigmoid10 ? 16 : (blockDim.x >> 5);
     float s = 0.f, b = -INFINITY;
     if (kSigmoid10 || e < n_expert) {
-        s = score(logits[e], gate);
+        s = router_gate_score(logits[e], gate);
         b = bias ? s + bias[e] : s;
         if (kPrior && held.held(e)) b += prior;
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
@@ -615,7 +607,7 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
     float s[EP], b[EP];
 #pragma unroll
     for (int j = 0; j < EP; ++j) {
-        s[j] = score(tl[lane + 32 * j], gate);
+        s[j] = router_gate_score(tl[lane + 32 * j], gate);
         b[j] = bias ? s[j] + bias_reg[j] : s[j];
         if (isnan(b[j])) { b[j] = -INFINITY; s[j] = 0.f; }
     }

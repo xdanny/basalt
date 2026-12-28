@@ -166,6 +166,9 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// --route-tail-skip-share / --route-substitution-gap: route_good_lossy's table and weight policy (lookup_weighted).
+    float route_tail_skip_share = 0.0f;
+    float route_substitution_gap = 0.0f;
     /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
     /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
     bool sparse_down = false;
@@ -208,7 +211,11 @@ public:
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
-        bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
+        bool dropped[kMaxK] = {};          ///< id -1: a lossy routing flag dropped the entry; nothing computes it
+        /// lookup_weighted: original experts that earned promotion (promote_weighted), and their lookup slot (-1: swapped)
+        int n_promote = 0;
+        int promote_queue[kMaxK] = {};
+        int promote_at[kMaxK] = {};
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
@@ -335,10 +342,13 @@ public:
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
     void forget_use();
-    /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
-    /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
-    /// source, no stamp, and fetch, promote and the CPU's share pass it by.
+    /// Land queued copies, stamp and count picks, and start file reads. A dropped id
+    /// (-1 with a lossy routing flag) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    /// Weighted lookup for route_good_lossy(): `uniq` [nu] runs as in lookup; `orig`/`fin`/`share` [n] score kept picks
+    /// (fin >= 0) into w_score_ and queue misses (including substituted ones) into lk.promote_queue.
+    bool lookup_weighted(int layer, const int32_t* uniq, int nu, const int32_t* orig, const int32_t* fin, const float* share,
+                         int n, Lookup& lk, std::string& err);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
@@ -346,6 +356,9 @@ public:
     /// the order of the rows kept and not how they were grouped into windows.
     void stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
                     const uint64_t* before);
+    /// After stamp_rows: the experts the `keep`-marked rows of `ids` ([rows][k], -1 none) ran take the current tick, so
+    /// none of them gives its slot away before the next window.
+    void stamp_ran(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
     /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
@@ -396,6 +409,8 @@ public:
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
+    /// promote after lookup_weighted: candidates in lk.promote_queue not taken by fetch, passing scaled admit_margin.
+    void promote_weighted(int layer, const Lookup& lk);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
@@ -490,14 +505,18 @@ public:
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
     float route_prior() const { return route_prior_; }
-    bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
+    float route_tail_skip_share() const { return route_tail_skip_share_; }
+    float route_substitution_gap() const { return route_substitution_gap_; }
+    /// --route-tail-skip-share or --route-substitution-gap: route_good_lossy's windows, learned by lookup_weighted.
+    bool route_good_lossy() const { return route_tail_skip_share_ > 0.0f || route_substitution_gap_ > 0.0f; }
+    bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f || route_good_lossy(); }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
-    void publish_held(cudaStream_t stream);
+    void publish_held(cudaStream_t stream, uint32_t layer_mask = 0);
     /// `layer`'s held table as the routing kernels read it (empty without route_lossy()).
     kernels::ResidentTabs held_tabs(int layer) const;
-    /// The tail skip's counters (basalt/kernels/route_lossy.hpp), device; null without route_lossy().
+    /// The lossy routing kernels' counters (basalt/kernels/route_lossy.hpp, kRouteCounts), device; null without route_lossy().
     unsigned long long* route_counts() const { return route_counts_; }
     /// n_embd zeros on the main card: the output row of a dropped entry.
     const float* zero_row() const { return zero_row_; }
@@ -673,11 +692,9 @@ private:
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
-    /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
-    /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
-    /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify, and
-    /// beside exact-size RAM places only homes of `need_bytes`: each swap then frees a place of the size it took.
-    /// A nonzero recent_span protects slots used within that many layer lookups.
+    bool vram_by_use() const { return s_.victim_half_life > 0; }
+    /// Pick a fitting VRAM victim by recency or heat (looks_ or w_score_), returning its stamp in best. Exact swaps must
+    /// preserve size; nonzero recent_span boosts recent hits, and tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
@@ -885,6 +902,22 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    float route_tail_skip_share_ = 0.0f;
+    float route_substitution_gap_ = 0.0f;
+    /// With route_good_lossy(): the main card's victims and the promotions go by w_score_ in place of looks_.
+    bool weight_policy_ = false;
+    static constexpr uint32_t kWeightUnit = 1024;    ///< w_score_ of a pick that carries its token's whole weight
+    static constexpr uint32_t kMaxWScore = 16384;
+    std::vector<uint32_t> w_score_;          ///< [layer * n_expert + e] its picks' router weight, halved with looks_
+    std::vector<uint64_t> w_mark_, w_seen_;  ///< [e] the tick of lookup_weighted that has it in uniq, that counted it
+    std::vector<int32_t> w_at_;              ///< [e] its entry of uniq in that lookup
+    /// Victim heat metric: w_score_ under weight_policy_, else looks_; heat_margin is admit_margin in that unit.
+    bool by_heat() const { return weight_policy_ || vram_by_use(); }
+    int heat(size_t idx) const { return weight_policy_ ? (int) w_score_[idx] : (int) looks_[idx]; }
+    int slot_heat(size_t idx, uint64_t st, uint64_t recent_span) const;
+    int heat_margin() const;
+    /// Whether `e` beats the main-card victim oldest_slot gives by heat_margin().
+    bool beats_victim(int layer, int e, bool homes_too = true) const;
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err);
     bool init_mxfp4_sectors(int layers, std::string& err);
@@ -929,6 +962,7 @@ private:
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    static constexpr int kRouteCounts = 16;   ///< route_counts_'s counters (route_report)
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

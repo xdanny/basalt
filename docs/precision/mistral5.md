@@ -1,4 +1,4 @@
-# Mistral 5 Nano precision
+﻿# Mistral 5 Nano precision
 
 What the `mistral5` pack of Mistral 5 Nano Preview costs against the model as the vLLM reference runs it. The release is not
 BF16: its routed experts are MXFP4, the format they were trained in, and no BF16 copy of them exists, so the pack's experts are
@@ -83,7 +83,7 @@ The pack scores through the decode path that serves requests (`--spec 0`), on on
 | reasoning | 0.0019 |
 | tools | 0.0039 |
 | long | 0.0100 |
-| **all** | **0.00601 ± 0.00016** |
+| **all** | **0.00601 Â± 0.00016** |
 
 Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The error bar is the conversation bootstrap of the
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
@@ -113,25 +113,25 @@ card in the same way as the main card's.
   `--spec 0` token for token, including a full 32-row verify window, and one card against two on the logits.
 
 Scored on the full 417-conversation suite (`--gpu 0,1 --gpu-mode tensor --kv fp8 --spec 0`, 491,059 assistant rows,
-`--quality-max-context 34000`): mean KLD **0.006056 ± 0.000162**, top-1 agreement **97.29 ± 0.06%**, PPL ratio
-**1.005346 ± 0.000207** (within 0.2σ of one card's 0.00601 ± 0.00016). On the 21-conversation `--smoke` subset (26,133 rows),
-`--kv int8 --spec 0` scores KLD **0.004800 ± 0.000390** (top-1 97.44 ± 0.23%, PPL ratio 1.003986 ± 0.000701) in tensor mode
-and **0.004842 ± 0.000395** (top-1 97.39 ± 0.21%) on one card; one-card `--kv fp8 --spec 0` with column-major sparse `W_down`
-scores **0.005252 ± 0.000405** (top-1 97.35 ± 0.20%) against **0.005370 ± 0.000414** (top-1 97.32 ± 0.25%) with q8_1 CPU down
+`--quality-max-context 34000`): mean KLD **0.006056 Â± 0.000162**, top-1 agreement **97.29 Â± 0.06%**, PPL ratio
+**1.005346 Â± 0.000207** (within 0.2Ïƒ of one card's 0.00601 Â± 0.00016). On the 21-conversation `--smoke` subset (26,133 rows),
+`--kv int8 --spec 0` scores KLD **0.004800 Â± 0.000390** (top-1 97.44 Â± 0.23%, PPL ratio 1.003986 Â± 0.000701) in tensor mode
+and **0.004842 Â± 0.000395** (top-1 97.39 Â± 0.21%) on one card; one-card `--kv fp8 --spec 0` with column-major sparse `W_down`
+scores **0.005252 Â± 0.000405** (top-1 97.35 Â± 0.20%) against **0.005370 Â± 0.000414** (top-1 97.32 Â± 0.25%) with q8_1 CPU down
 activations.
 
 ### AVX2 CPU experts
 
 On a Core Ultra 9 285K and one RTX 5090 at 475 W, the same 417 conversations were scored with 5,600 GPU expert
 copies across 28 layers, FP8 KV, `--spec 0` and a 34,000-token context. The comparison uses the assistant reference,
-top 256 and 2,000 conversation bootstrap resamples. Each ± is one standard error.
+top 256 and 2,000 conversation bootstrap resamples. Each Â± is one standard error.
 
 | CPU down projection | Mean KLD | Top-1 agreement | PPL ratio |
 | --- | ---: | ---: | ---: |
-| Dense Q8_0 | 0.006014 ± 0.000158 | 97.279% ± 0.061% | 1.005329 ± 0.000206 |
-| Sparse FP32 | 0.005993 ± 0.000162 | 97.294% ± 0.060% | 1.005337 ± 0.000196 |
+| Dense Q8_0 | 0.006014 Â± 0.000158 | 97.279% Â± 0.061% | 1.005329 Â± 0.000206 |
+| Sparse FP32 | 0.005993 Â± 0.000162 | 97.294% Â± 0.060% | 1.005337 Â± 0.000196 |
 
-The paired changes were −0.000020 ± 0.000022 KLD and +0.015 ± 0.020 percentage points of top-1 agreement.
+The paired changes were âˆ’0.000020 Â± 0.000022 KLD and +0.015 Â± 0.020 percentage points of top-1 agreement.
 The scorer bounds missing reference IDs by the last logged probability on each row. The column-major layout also
 changes the GPU decode and prompt kernels, so these scores cover the complete layout change.
 
@@ -144,16 +144,41 @@ CUDA 13.3, 417 conversations / 491,059 scored assistant rows against `ref_mistra
 
 | Metric | Row-major dense (`main`) | Column-major sparse (VRAM homes) | Paired delta |
 | --- | ---: | ---: | ---: |
-| Mean KLD | 0.00599909 ± 0.00015932 | 0.00600937 ± 0.00015746 | +0.00001028 ± 0.00002352 |
-| Top-1 agreement | 97.32089% ± 0.05968% | 97.30582% ± 0.05940% | −0.01507 ± 0.01874 pp |
-| PPL / BF16 | 1.005266 ± 0.000186 | 1.005458 ± 0.000200 | +0.01909 ± 0.01061% relative |
+| Mean KLD | 0.00599909 Â± 0.00015932 | 0.00600937 Â± 0.00015746 | +0.00001028 Â± 0.00002352 |
+| Top-1 agreement | 97.32089% Â± 0.05968% | 97.30582% Â± 0.05940% | âˆ’0.01507 Â± 0.01874 pp |
+| PPL / BF16 | 1.005266 Â± 0.000186 | 1.005458 Â± 0.000200 | +0.01909 Â± 0.01061% relative |
 
 KLD and top-1 match within noise; relative PPL increases by about 1.8 standard errors. Because
 `mxfp4_down_sparse.cuh` accumulates full 32-element blocks in `int32` across contiguous group order (while the dense
 kernel reduces 16-element half-blocks in lane-interleaved order), this is not bitwise equivalent and greedy output can
 diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` RAM / `150` copies matched all 747
-tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
-prose `5.813 → 4.362`.
+tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 â†’ 5.778`, structured `9.908 â†’ 7.340`,
+prose `5.813 â†’ 4.362`.
+
+## Lossy routing flags
+
+What the flags do and why both should be set together: [quality](quality.md#lossy-routing-flags).
+
+The table below serves as a recommendation for choosing flag values on 16 GB VRAM systems, since setting either flag alone or using uncoordinated values gives worse results than the pairs in the table.
+
+**Measured system and setup:** `RTX 5060 Ti` (`16 GiB` VRAM at `180 W`, `PCIe 3.0 x8`, `6.9 GB/s` host-to-device), `Intel Xeon CPU E5-2696 v4, 22 cores` (`57.5 GB/s` RAM read), running the MXFP4 pack with `--gpu 1 --seed 1 --max-context 262144 --vram-reserve-mib 0 --kv fp8 --vision --spec 3 --pool-workers 21`.
+
+In every row below, `VRAM lookups`, `conv (tok/s)`, `struct (tok/s)`, and `prose (tok/s)` are the arithmetic means of four `basalt-bench -t conv,struct,prose --spec 3` runs with `--pool-workers 21` (starting with both flags off at `0`, `0`). `KLD`, `Same top-1`, and `PPL` are measured from the full 417-conversation / 491,059-row assistant quality suite (`ref_mistral5_nano_assistant.safetensors`, `--quality-max-context 34000`, `--spec 3`, `--pool-workers 21`; BF16 reference `1.2776` PPL).
+
+| `--route-tail-skip-share` | `--route-substitution-gap` | KLD | Same top-1 | PPL | VRAM lookups | conv (tok/s) | struct (tok/s) | prose (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | `0` | `0.0060` | `97.30%` | `1.2843` | `77.9%` | `107.03` | `428.99` | `113.57` |
+| `0.0864` | `0.008` | `0.0124` | `96.18%` | `1.2936` | `85.7%` | `117.34` | `447.66` | `119.43` |
+| `0.241` | `0.0135` | `0.0423` | `93.21%` | `1.3371` | `93.3%` | `133.15` | `477.15` | `124.71` |
+| `0.312` | `0.04` | `0.0716` | `91.27%` | `1.3821` | `95.7%` | `123.81` | `490.83` | `126.11` |
+| `0.469` | `0.008` | `0.1548` | `87.42%` | `1.5136` | `96.8%` | `130.90` | `508.40` | `126.72` |
+
+Effective per-step decode time decreases across every successive row on all fixtures, including rows 3â€“5 where four-run averaged `conv` tok/s varies (`133.15 â†’ 123.81 â†’ 130.90`) due to speculative draft-acceptance variance while per-window latency still decreases monotonically (`15.34 â†’ 14.58 â†’ 14.35 ms/window`).
+
+- **Optimized for `prose` at low KLD and `conv` at higher KLD:** rows 2â€“3 optimize `prose` decode speed because Mistral spends a particularly large share of generation time in Thinking, whose token dynamics are closest to `prose`. Rows 4â€“5 optimize `conv` decode speed because in this higher-KLD region raising KLD further yields no meaningful gain for `prose` while still accelerating `conv` decode.
+- **16 GB VRAM system vs other VRAM budgets:** this table was adjusted for 16 GB VRAM system (109/512 experts in VRAM). On systems with larger total VRAM, more experts remain GPU-resident, so speedups will be significantly lower, while the KLD increase will also be smaller. Conversely, running with less available VRAM or a larger `--vram-reserve-mib` (including the default `512 MiB` vs `0` here) keeps fewer experts in VRAM, so speedups will be higher than shown in the table, while the KLD increase will also be larger.
+- **Weaker CPUs:** on systems with weaker CPUs than the measured host, the decode speedup is larger than shown in the table.
+- **Setup (`--spec 3`, `--pool-workers 21`, and `--max-context 262144`):** `--spec 3` is used because it delivers slightly higher generation speed on this system, and `--pool-workers 21` pins one worker per remaining physical core alongside the host loop thread. `--max-context 262144` is much closer to realistic model usage, and on a small model like Mistral 5 Nano enough experts fit in VRAMâ€”while the lossy flags cushion extra misses as context fillsâ€”so the performance penalty of a large context window stays relatively low. Because Mistral 5 backs KV cache beyond 32,768 tokens dynamically as the conversation grows ([memory](../models/mistral5.md#memory)), raising `--max-context` above `32768` does not cut the initial expert count in VRAM at startup (prompt start); expert slots are reclaimed only as active context fills past 32,768 tokens, where fewer resident experts increase both the relative speedup and the KLD cost.
 
 ## Reproduce
 
