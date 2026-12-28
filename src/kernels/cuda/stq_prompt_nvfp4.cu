@@ -345,11 +345,9 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_nvfp4_kernel(DequantFp4
         const uint32_t* p0 = t0_base + bd * W;
         const uint32_t* p1 = t1_base + bd * W;
         uint32_t w0[LW::NW], af0[4], af1[4];
-#pragma unroll
-        for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(p0 + lw.idx[j]);
+        lw.load_ldg(p0, w0);
         Policy::frag(lw, w0, pp, af0);
-#pragma unroll
-        for (int j = 0; j < LW::NW; ++j) w0[j] = __ldg(p1 + lw.idx[j]);
+        lw.load_ldg(p1, w0);
         Policy::frag(lw, w0, pp, af1);
 
         uint32_t lo0, hi0, lo1, hi1;
@@ -427,7 +425,9 @@ void launch_dequant_fp4(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w
         case 52: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<52>>, grd, blk, 0, st, a); break;
         case 54: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<54>>, grd, blk, 0, st, a); break;
         case 56: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<56>>, grd, blk, 0, st, a); break;
+        case 58: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<58>>, grd, blk, 0, st, a); break;
         case 60: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<60>>, grd, blk, 0, st, a); break;
+        case 62: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<62>>, grd, blk, 0, st, a); break;
         case 64: bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<StaticDqFp4Policy<64>>, grd, blk, 0, st, a); break;
         default:
             if (a.n <= 42) bk::launch_pdl(stq_dequant_pair1_nvfp4_kernel<DynDqFp4Policy<1>>, grd, blk, 0, st, a);
