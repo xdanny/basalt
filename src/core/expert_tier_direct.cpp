@@ -484,8 +484,9 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         // Apply the same admission margin as promote(). The CPU can consume a cold miss from the
         // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
         const int margin = retained ? s_.prompt_admit_margin : s_.admit_margin;
+        const int h_margin = weight_policy_ ? margin * (int) (kWeightUnit / (uint32_t) std::max(1, s_.top_k)) : margin;
         if (no_slot || (s_.admit_uses > 0 && !lk.again[i]) ||
-            (old_e >= 0 && margin > 0 && vram_by_use() && looks_[base + e] < looks_[base + old_e] + margin)) {
+            (old_e >= 0 && margin > 0 && by_heat() && heat(base + e) < heat(base + old_e) + h_margin)) {
             if (gpu[i]) {
                 lk.dev[i] = stage_dev_ + (size_t) ss * stage_stride_ + skip;
                 lk.host[i] = nullptr;

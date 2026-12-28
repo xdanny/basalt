@@ -336,7 +336,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }
 
-// Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's and UVA pairs stay.
+// Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's and UVA pairs stay,
+// and a dropped pair's (id -1) row is zeroed.
 __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* __restrict__ ids,
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
@@ -356,7 +357,12 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
         return;
     }
     const int e = ids[p];
-    if (e < 0 || tab[e] || (uva_mask && uva_mask[p])) return;
+    if (e < 0) {   // a pair the routing dropped: its weight is 0, over a zero row
+        float* o = out + (size_t) p * width;
+        for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = 0.f;
+        return;
+    }
+    if (tab[e] || (uva_mask && uva_mask[p])) return;
     const int peer = link.has != nullptr ? link.has[e] : 0;   // a peer card's pair (1: the link's card, 2: its second): the flag was waited for (peer_wait)
     __shared__ uint32_t taken;
     if (threadIdx.x == 0)

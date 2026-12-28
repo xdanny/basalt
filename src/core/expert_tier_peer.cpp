@@ -180,8 +180,8 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
         const int32_t po = peer_owner_[(size_t) s];
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
-        if (vram_by_use()) {
-            const uint16_t lv = looks_[base + po];
+        if (by_heat()) {
+            const auto lv = (uint16_t) heat(base + po);
             if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
                 best_looks = lv;
                 best_stamp = st;
@@ -216,7 +216,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep, uniform))
         return false;
     const size_t base = (size_t) layer * n_expert_;
-    if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
+    if (s_.admit_margin > 0 && by_heat() && heat(base + e) < (int) best_looks + heat_margin())
         return false;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
@@ -252,13 +252,13 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
         if (e < 0 || e >= n_expert_) continue;
         const int32_t ms = res_[base + e];
         if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
-        const uint16_t lv = vram_by_use() ? looks_[base + e] : 1;
+        const uint16_t lv = by_heat() ? (uint16_t) heat(base + e) : (uint16_t) 1;
         if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
     }
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
-    if (slot < 0 || (vram_by_use() && best_looks > hot_looks)) return;
+    if (slot < 0 || (by_heat() && best_looks > hot_looks)) return;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const int32_t place = take_place(layer, slot_stride);
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
