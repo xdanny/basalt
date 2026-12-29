@@ -193,7 +193,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     __shared__ int16_t m_exp[512], exp_grp[512];
     __shared__ int32_t grp_cursor[512];
     __shared__ uint8_t is_uva[512];
-    __shared__ int m_total;
+    __shared__ int m_total, eligible;
     const int n = rows * k;
     const bool use_uva = uva.uva_tab != nullptr && uva.pct > 0;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             is_uva[e] = 0;
             exp_grp[e] = -1;
         }
-        if (threadIdx.x == 0) m_total = 0;
+        if (threadIdx.x == 0) m_total = eligible = 0;
     }
     int any = 0;
     __syncthreads();
@@ -226,16 +226,13 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         }
         for (int e = (int) threadIdx.x; e < 512; e += kRingThreads) {
             if (miss_cnt[e] > 0) {
-                const int pos = atomicAdd(&m_total, 1);
-                m_exp[pos] = (int16_t) e;
+                atomicAdd(&m_total, 1);
+                if (uva.uva_tab[e]) m_exp[atomicAdd(&eligible, 1)] = (int16_t) e;
             }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            const int mt = m_total;
-            int elig = 0;
-            for (int j = 0; j < mt; ++j)
-                if (uva.uva_tab[m_exp[j]] != 0ull) ++elig;
+        if (threadIdx.x < 32) {
+            const int mt = m_total, elig = eligible;
             int n_gpu = 0;
             if (uva.pct >= 100) {
                 n_gpu = elig;
@@ -247,31 +244,29 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             }
             int off = 0;
             for (int g = 0; g < n_gpu; ++g) {
-                int best_e = -1;
-                uint32_t best_c = 0;
-                for (int j = 0; j < mt; ++j) {
+                // Each lane owns its list entries across rounds. Higher counts win, then lower ids.
+                uint32_t key = 0;
+                for (int j = (int) threadIdx.x; j < elig; j += 32) {
                     const int e = m_exp[j];
-                    if (is_uva[e] || uva.uva_tab[e] == 0ull) continue;
-                    const uint32_t c = miss_cnt[e];
-                    if (c > best_c || (c == best_c && (best_e < 0 || e < best_e))) {
-                        best_c = c;
-                        best_e = e;
-                    }
+                    if (!is_uva[e]) key = max(key, (miss_cnt[e] << 9) | (511u - e));
                 }
-                if (best_e < 0) {
-                    n_gpu = g;
-                    break;
+                const uint32_t winner = __reduce_max_sync(0xffffffffu, key);
+                const int best_e = 511 - (int) (winner & 511u);
+                if (threadIdx.x == 0) {
+                    is_uva[best_e] = 1;
+                    exp_grp[best_e] = (int16_t) g;
+                    uva.ptr[g] = uva.uva_tab[best_e];
+                    uva.start[g] = off;
+                    grp_cursor[g] = off;
                 }
-                is_uva[best_e] = 1;
-                exp_grp[best_e] = (int16_t) g;
-                uva.ptr[g] = uva.uva_tab[best_e];
-                uva.start[g] = off;
-                grp_cursor[g] = off;
-                off += (int) best_c;
+                off += (int) (winner >> 9);
+                __syncwarp();
             }
-            uva.start[n_gpu] = off;
-            uva.start[n_gpu + 1] = off;
-            *uva.ng = n_gpu;
+            if (threadIdx.x == 0) {
+                uva.start[n_gpu] = off;
+                uva.start[n_gpu + 1] = off;
+                *uva.ng = n_gpu;
+            }
         }
         __syncthreads();
         int any_cpu = 0;
