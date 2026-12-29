@@ -11,6 +11,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -20,8 +21,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels::stq_detail {
 namespace {
@@ -38,14 +37,14 @@ const float* pair1_wscale_dev() {
     static std::atomic<const float*> ptrs[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        throw std::runtime_error("stq_prompt_nvfp4: invalid CUDA device");
+        throw_runtime("stq_prompt_nvfp4: invalid CUDA device");
     }
     const float* p = ptrs[dev].load(std::memory_order_acquire);
     if (!p) {
         void* addr = nullptr;
         const cudaError_t e = cudaGetSymbolAddress(&addr, g_pair1_nvfp4_wscale);
         if (e != cudaSuccess) {
-            throw std::runtime_error(std::string("stq_prompt_nvfp4: wscale symbol: ") + cudaGetErrorString(e));
+            throw_runtime("stq_prompt_nvfp4: wscale symbol: %s", cudaGetErrorString(e));
         }
         p = static_cast<const float*>(addr);
         ptrs[dev].store(p, std::memory_order_release);
@@ -55,7 +54,7 @@ const float* pair1_wscale_dev() {
 
 void check_cuda_fp4(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }

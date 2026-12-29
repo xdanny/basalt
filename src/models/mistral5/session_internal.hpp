@@ -434,7 +434,7 @@ private:
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
-    void draft_rows(int rows, int n, int64_t keys, bool packed);
+    void draft_rows(int rows, int n, int64_t keys);
     bool run_draft_rows(int rows, int n, int64_t keys, std::string& err);
 
     // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the
