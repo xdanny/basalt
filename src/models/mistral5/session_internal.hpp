@@ -109,6 +109,8 @@ struct Drafts {
     bool pending_ram = false;
     bool pending_off = false;
     bool pending_svip = false;
+    BatchDraftOutput batch_out;
+    int batch_row = 0;
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
@@ -124,11 +126,13 @@ struct BatchScratch {
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][3][rows]
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
-    /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
-    /// probabilities [kMaxDrafts][slots][kLogprobStride].
+    /// packed picks and probabilities (and their pinned staging), the first step's states, the block's rows and
+    /// row_logprobs' full-stride output.
     struct {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
+        model::GraphLru<core::CapturedGraph> graphs{32};
+        model::GraphLru<uint8_t> seen{64};
     } dr;
     /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
     /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
@@ -430,7 +434,8 @@ private:
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
-    void draft_rows(int rows, int n, int64_t keys);
+    void draft_rows(int rows, int n, int64_t keys, bool packed);
+    bool run_draft_rows(int rows, int n, int64_t keys, std::string& err);
 
     // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the
     // session's own members)

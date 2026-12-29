@@ -16,6 +16,7 @@
 #include "models/mistral5/residency.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <utility>
@@ -99,7 +100,7 @@ bool Session::history_flush(std::string& err) {
 
 // The chain of `n` drafts of `rows` slots, a row each (the segments segs_ name, launches only), on the batch window's scratch:
 // draft_chain's steps on the window kernels, each slot's attention on its own MTP cache.
-void Session::draft_rows(int rows, int n, int64_t keys) {
+void Session::draft_rows(int rows, int n, int64_t keys, bool packed) {
     const MtpWeights& mt = *m_.mtp();
     BatchScratch& b = m_.batch();
     Work& w = b.w;
@@ -108,10 +109,11 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
+    const BatchDraftOutput out{b.dr.io + (size_t) (kMaxDrafts + 1) * S, packed ? rows : S, n};
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = b.dr.io + (size_t) j * S;
-        const int32_t* tok = b.dr.io + (size_t) (kMaxDrafts + j) * S;
-        int32_t* pick = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
+        int32_t* pick = out.picks + out.index(j, 0);
+        const int32_t* tok = j ? pick - out.rows : b.dr.io + (size_t) kMaxDrafts * S;
         embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
@@ -145,7 +147,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
         mx8(w, head, w.hn, rows, b.logits);
-        float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+        float* lp = packed && m_.draft_map() ? out.probs() + out.index(j, 0)
+                                            : b.dr.lp + out.index(j, 0) * bk::kLogprobStride;
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
         if (m_.draft_map()) {
@@ -158,6 +161,39 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
         bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
     }
+}
+
+// Only the launches are captured. Positions, anchors, initial states and the row table are staged every call.
+// Expert moves rewrite the same device table. The off-card and peer modes change the launches themselves.
+bool Session::run_draft_rows(int rows, int n, int64_t keys, std::string& err) {
+    auto& dr = m_.batch().dr;
+    const TierExperts& ex = *m_.experts();
+    model::GraphLru<core::CapturedGraph>::Key key;
+    key.reserve(7 + 7 * segs_.size());
+    key.insert(key.end(), {(uint64_t) rows, (uint64_t) n, (uint64_t) keys, ex.all_on_card(), ex.off_card(), ex.peer(),
+                           (uintptr_t) ex.tab(m_.mtp()->moe.layer)});
+    for (const Seg& sg : segs_) {
+        // kv_store and the indexer take each cache by value, even with row_kv staged for attention.
+        const SdsaCache& c = sg.s->mtp_cache_;
+        key.insert(key.end(), {(uint64_t) sg.keys, (uintptr_t) c.kv, (uintptr_t) c.idx, (uint64_t) c.fmt,
+                               (uint64_t) kv_stride(c), (uint64_t) idx_stride(c), sg.s->adapter_ >= 0});
+    }
+    if (auto* graph = dr.graphs.find(key)) return graph->launch(stream_, err);
+    const auto pass = [&] { draft_rows(rows, n, keys, true); };
+    uint8_t* seen = dr.seen.find(key);
+    if (!seen || *seen == model::BatchShared::kGraphless || model::batch_capture_held().load(std::memory_order_relaxed)) {
+        if (!seen) dr.seen.insert(std::move(key), uint8_t(model::BatchShared::kSeenOnce));
+        pass();
+        return true;
+    }
+    dr.graphs.make_room();
+    core::CapturedGraph graph;
+    const auto ran = core::capture_or_direct(graph, stream_, pass,
+                                             [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+    if (ran == core::CaptureRun::Failed) return false;
+    if (ran == core::CaptureRun::Captured) dr.graphs.insert(std::move(key), std::move(graph));
+    else *seen = model::BatchShared::kGraphless;
+    return true;
 }
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
@@ -245,14 +281,36 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     stage_row_kv(slot, true);
     cudaEventRecord(b.stage_ev[slot], stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
+    static const bool batch_graph_on = [] {
+        const char* v = std::getenv("BASALT_MISTRAL5_BATCH_MTP_GRAPH");
+        return !v || !*v || std::atoi(v) != 0;
+    }();
     try {
         const bk::PdlScope pdl(true, true);
         m_.bump_batch_round_gen();
-        draft_rows(rows, most, most_keys);
+        if (batch_graph_on) {
+            if (!run_draft_rows(rows, most, most_keys, err)) return fail(err);
+        } else draft_rows(rows, most, most_keys, false);
     } catch (const std::exception& e) {
         return fail(e.what());
     }
     segs_.clear();
+    if (batch_graph_on) {
+        const size_t offset = (size_t) (kMaxDrafts + 1) * S;
+        const BatchDraftOutput out{b.dr.io + offset, rows, most}, host{b.dr.io_h + offset, rows, most};
+        // A subset head writes packed probabilities directly. Gather just column zero of the full head's logprobs.
+        if (!m_.draft_map() && cudaMemcpy2DAsync(out.probs(), sizeof(float), b.dr.lp, bk::kLogprobStride * sizeof(float),
+                                                sizeof(float), out.count(), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            return fail("cannot pack draft log probabilities");
+        if (cudaMemcpyAsync(host.picks, out.picks, out.bytes(), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            return fail("cannot read the batched drafts");
+        for (int r = 0; r < rows; ++r) {
+            Drafts& d = on[(size_t) r]->ds_;
+            d.batch_out = host;
+            d.batch_row = r;
+        }
+        return {};
+    }
     for (int r = 0; r < rows; ++r) {   // each slot's picks and their log probabilities, read by its draft_end
         Drafts& d = on[(size_t) r]->ds_;
         cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
@@ -348,6 +406,8 @@ void Session::draft_chain(int n, int64_t keys) {
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
+    ds_.batch_out = {};
+    ds_.pending_svip = false;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
     if (n < 1 || pos < 1 || pos + n > m_.context() || !ensured(pos + n).ok()) {   // unbacked: no drafts
@@ -484,10 +544,12 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = lim;
     ds_.n_drawn = drawn ? n : 0;
+    const BatchDraftOutput& out = ds_.batch_out;
     for (int i = 0; i < n; ++i) {
-        ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
+        const size_t at = out.index(i, ds_.batch_row);
+        ids[i] = out.picks ? out.picks[at] : ds_.io_h[kMaxDrafts + 1 + i];
         if (drawn) ds_.drawn_tok[i] = ids[i];
-        const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
+        const float v = out.picks ? out.probs()[at] : ds_.lp_h[(size_t) i * bk::kLogprobStride];
         conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
     }
     return {};

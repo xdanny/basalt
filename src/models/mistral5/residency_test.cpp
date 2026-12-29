@@ -31,9 +31,9 @@ size_t recount(const std::vector<uint8_t>& v) {
     return n;
 }
 
-std::vector<uint64_t> make_batch_key(uint64_t seg_keys, bool any_head, bool all_on_card) {
+std::vector<uint64_t> make_batch_key(uint64_t seg_keys, bool any_head, bool all_on_card, bool adapted = false) {
     std::vector<uint64_t> key{seg_keys};
-    append_batch_graph_key(key, any_head, all_on_card);
+    append_batch_graph_key(key, any_head, all_on_card, adapted);
     return key;
 }
 
@@ -286,6 +286,10 @@ int main() {
     const auto b11 = make_batch_key(1024, true, true);
     check(b00 != b01 && b00 != b10 && b00 != b11 && b01 != b10 && b01 != b11 && b10 != b11,
           "batch keys are distinct across all (any_head, all_on_card) pairs");
+    for (bool head : {false, true})
+        for (bool full : {false, true})
+            check(make_batch_key(1024, head, full, false) != make_batch_key(1024, head, full, true),
+                  "base and adapted batches with the same composition must not share a graph");
 
     // Automatic VRAM placement: only explicit VRAM/diagnostic overrides disable KV-tail lending;
     // host-RAM budgeting (--resident-budget-gib) leaves automatic VRAM placement enabled.

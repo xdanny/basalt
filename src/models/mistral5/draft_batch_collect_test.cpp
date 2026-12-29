@@ -132,6 +132,23 @@ int main() {
     check(z0.flushed == 0 && ok1.flushed == 1 && ok2.flushed == 1, "happy path flushed counts");
     check(h_ok.on.size() == 2 && !h_ok.hist_on, "happy path active list");
 
+    // Three active slots in a wider window. Short asks still read from the longest chain's two planes.
+    {
+        struct {
+            int32_t ids[6] = {10, 11, 12, 20, 21, 22};
+            float probs[6] = {0.10f, 0.11f, 0.12f, 0.20f, 0.21f, 0.22f};
+        } packed;
+        const basalt::models::mistral5::BatchDraftOutput out{packed.ids, 3, 2};
+        const int asks[] = {2, 1, 2};
+        check(out.bytes() == sizeof(packed) && out.probs() == packed.probs, "one packed transfer covers both planes");
+        for (int r = 0; r < out.rows; ++r)
+            for (int j = 0; j < asks[r]; ++j) {
+                const size_t at = out.index(j, r);
+                const int id = 10 * (j + 1) + r;
+                check(out.picks[at] == id && out.probs()[at] == (float) id / 100.f, "slot reads its own pick and probability");
+            }
+    }
+
     // Shared host staging slot ranges remain disjoint across interleaved batch and history wraps.
     constexpr int kTestStage = 4;
     using basalt::models::mistral5::batch_io_slot_offset;

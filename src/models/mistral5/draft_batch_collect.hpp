@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace basalt::models::mistral5 {
@@ -14,6 +15,18 @@ inline constexpr int kHistoryIoPlanes = 2;
 inline constexpr size_t batch_io_slot_offset(int slot, int rows) {
     return (size_t) slot * (size_t) kBatchIoPlanes * (size_t) rows;
 }
+
+// One chain's picks followed by its probabilities (log probabilities for a full head), both [depth][rows].
+// A slot reads its column after draft_end synchronizes the shared stream.
+struct BatchDraftOutput {
+    int32_t* picks = nullptr;
+    int rows = 0, depth = 0;
+
+    size_t count() const { return (size_t) rows * depth; }
+    size_t bytes() const { return count() * (sizeof(int32_t) + sizeof(float)); }
+    float* probs() const { return reinterpret_cast<float*>(picks + count()); }
+    size_t index(int step, int row) const { return (size_t) step * rows + row; }
+};
 
 // Calls `ready(i)` for each slot in order, stopping at the first failing result while still calling `flush(herr)` for
 // rows queued by earlier slots. Calls `clear()` to drop unissued pending drafts whenever either `ready` or `flush`

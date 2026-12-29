@@ -239,12 +239,17 @@ uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
     return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
 }
 
+// The positions and anchor, then at most one pick and one float per row and step.
+static size_t batch_draft_io_bytes(int rows) {
+    return (size_t) (kMaxDrafts + 1) * rows * sizeof(int32_t) + BatchDraftOutput{nullptr, rows, kMaxDrafts}.bytes();
+}
+
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
 template <class A>
 void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
-    b.dr.io = (int32_t*) a((size_t) (2 * kMaxDrafts + 1) * rows * 4);
+    b.dr.io = (int32_t*) a(batch_draft_io_bytes(rows));
     b.dr.hin = f(rows * E), b.dr.cat = f(rows * 2 * E), b.dr.x = f(rows * E), b.dr.res = f(rows * E);
     b.dr.lp = f((int64_t) kMaxDrafts * rows * bk::kLogprobStride);
     b.dr.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(rows, g.n_vocab));
@@ -315,6 +320,7 @@ BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
     shared.graphs.clear();
+    dr.graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
@@ -376,7 +382,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's picks";
         return false;
     }
-    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (mtp && cudaHostAlloc((void**) &b.dr.io_h, batch_draft_io_bytes(rows), cudaHostAllocDefault) != cudaSuccess) {
         b.dr.io_h = nullptr;
         err = "cannot pin the batched drafter's staging";
         return false;
