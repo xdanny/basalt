@@ -252,6 +252,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
                             thinking and parser.state in UNOPENED and not thinking_n and not answered)
+                        unopened_content = (
+                            thinking and bool(self.dialect.reasoning_ban) and parser.state == "content"
+                            and not thinking_n and not answered and not thinking_closed)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -262,7 +265,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             more = {**more, "pin_session": True}
                         if takes_stamps:
                             more = {**more, "stamps": stamps}
-                        pass_sampling, phase_thinking = phase_sampling(sampling, thinking, may_think)
+                        pass_sampling, phase_thinking = phase_sampling(
+                            sampling, thinking, may_think or unopened_content)
                         phase_stopped = False
                         if isinstance(ids, PromptText) and ids.clip and not isinstance(prompt, PromptText):
                             pass_sampling = {**(pass_sampling or {}), CLIP_KEY: True}
@@ -532,6 +536,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     break
                                 if (phase_thinking and not phase_stopped and parser.state != "reasoning"
                                         and not (parser.state in UNOPENED and not thinking_n and not answered)
+                                        and not (bool(self.dialect.reasoning_ban) and parser.state == "content"
+                                                 and not thinking_n and not answered and not thinking_closed)
                                         and at_text_boundary(parser, detok)):
                                     if soft is not None:
                                         soft.set()      # the tag closed the thinking: the next pass answers
