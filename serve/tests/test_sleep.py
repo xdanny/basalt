@@ -44,6 +44,19 @@ class FreeRam(unittest.TestCase):
         self.assertEqual(self.read({**mem, stats: "name type data\nsize 4 1\n"}), 20480)
         self.assertIsNone(self.read({stats: arc(26624, 12288, 2048)}))
 
+    def test_windows_fallback_reads_global_memory_status(self):
+        import ctypes
+        from serve import service_sleep
+
+        def fake_status(ptr):
+            ptr._obj.ullAvailPhys = 78 * (1 << 30)
+            return 1
+
+        fake_windll = SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=fake_status))
+        with mock.patch.object(service_sleep.os, "name", "nt"), \
+                mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            self.assertEqual(self.read({}), 78 * 1024)
+
 
 class SleepyEngine(ProcessEngine):
     takes_text = False      # its generate() is the mock engine's: ids only
