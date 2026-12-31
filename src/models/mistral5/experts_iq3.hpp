@@ -19,14 +19,15 @@
 
 namespace basalt::models::mistral5 {
 
+inline bool cold_iq3_enabled() {
+    const char* v = std::getenv("BASALT_COLD_IQ3");
+    return !v || !*v || std::atoi(v) != 0;
+}
+
 template <class Experts>
 void build_iq3_mirror(Experts& p, core::ExpertTier& tier, const Geometry& g, bool uva_overridden) {
     // HOBBIT asymmetric cold-RAM IQ3_XXS CPU mirror (up projection only; VRAM, SM-UVA, and sparse down stay 100% MXFP4).
-    const bool cold_iq3_env = [] {
-        const char* v = std::getenv("BASALT_COLD_IQ3");
-        return !v || !*v || std::atoi(v) != 0;
-    }();
-    if (cold_iq3_env && p.off && tier.sparse_down() && !tier.fmt(0).down_sectors && tier.peers().empty() &&
+    if (cold_iq3_enabled() && p.off && tier.sparse_down() && !tier.fmt(0).down_sectors && tier.peers().empty() &&
         !tier.reads_open() && g.n_latent == 768 && g.n_ff_exp == 4096 && p.learn_layers > 0 && kernels::cpu::cpu_avx512_ok()) {
         platform::HostMemory memory;
         if (!platform::host_available_memory(memory)) memory = {};

@@ -636,6 +636,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     // Enable in-graph PCIe 5.0 UVA spillover when RAM experts are GPU-mapped via Host VMM in sparse colmajor layout.
     const char* env_pct = std::getenv("BASALT_UVA_PCT");
     if (env_pct) p.uva_pct = std::clamp(std::atoi(env_pct), 0, 100);
+    else if (!cold_iq3_enabled() && kernels::cpu::cpu_avx512_ok()) p.uva_pct = 0;
     if (const char* env_ctas = std::getenv("BASALT_UVA_CTAS")) p.uva_ctas = std::clamp(std::atoi(env_ctas), 4, 64);
     const bool uva_geom = p.uva_pct > 0 && tier.peers().empty() && !tier.reads_open() && tier.sparse_down() &&
                           !tier.fmt(0).down_sectors && g.n_latent == 768 && g.n_ff_exp == 4096 && g.n_expert == 512 &&
