@@ -639,8 +639,8 @@ void test_epoch_and_graph_invalidation() {
     const uint64_t solo_full = single_window_graph_key(4096, true, 1, 4);
     CHECK(solo_partial != solo_full, "solo graph key separates residency state");
     std::vector<uint64_t> batch_partial{4096}, batch_full{4096};
-    append_batch_graph_key(batch_partial, true, false);
-    append_batch_graph_key(batch_full, true, true);
+    append_batch_graph_key(batch_partial, true, false, false);
+    append_batch_graph_key(batch_full, true, true, false);
     CHECK(batch_partial != batch_full, "batch graph key separates residency state");
 
     // Release bumps epoch and forces full table rebuild scrubbing all freed pointers.
