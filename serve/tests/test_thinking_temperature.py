@@ -148,7 +148,7 @@ class ThinkingTemperatureKeys(unittest.TestCase):
             tag = dialect.reasoning_close.strip()
             with self.subTest(dialect=dialect.name, tag=tag):
                 class DialectTok(ByteTokenizer):
-                    SPECIALS = [tag]
+                    SPECIALS = list(dict.fromkeys([tag, *dialect.marked_controls]))
 
                 tok = DialectTok()
                 want_id = tok.encode(tag, parse_special=True)[-1]
@@ -158,9 +158,44 @@ class ThinkingTemperatureKeys(unittest.TestCase):
                 self.assertEqual(svc.think_close_id(), want_id)
                 self.assertNotEqual(want_id, ord(">"))
                 self.assertEqual(svc.think_close_seq(), want_seq)
-                if dialect.name != "mistral5":   # Mistral5 starts in content state until [THINK], so phase_sampling omits think_close on pass 0
-                    list(svc.run(tok.encode("prompt"), True, None, 64, {"thinking_temperature": 0.9}, threading.Event()))
-                    self.assertEqual(engine.requests[0][1]["think_close"], want_id)
+                list(svc.run(tok.encode("prompt"), True, None, 64, {"thinking_temperature": 0.9}, threading.Event()))
+                self.assertEqual(engine.requests[0][1]["think_close"], want_id)
+
+    def test_mistral5_thinks_at_thinking_temperature_and_switches_for_answer(self):
+        from serve.models.mistral5 import ARGS, CALL, EOS, THINK, THINK_END, Mistral5
+
+        class Tok(ByteTokenizer):
+            SPECIALS = [THINK, THINK_END, CALL, ARGS, EOS]
+
+        tok = Tok()
+        want_id = tok.encode(THINK_END, parse_special=True)[-1]
+        engine = MockEngine(tok, [THINK + "plan" + THINK_END + "wrong", "answer" + EOS])
+        svc = Service(engine, tok, Mistral5().template(""), dialect=Mistral5())
+        request = {"temperature": 0.0, "thinking_temperature": 0.6}
+        with patch.object(svc, "think_close_seq", return_value=[12, 34]):
+            events = list(svc.run(tok.encode("prompt"), True, None, 128, request, threading.Event()))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.6, 0.0])
+        self.assertEqual(engine.requests[0][1]["think_close"], want_id)
+        self.assertEqual(engine.requests[0][1]["think_close_seq"], "12,34")
+        for key in ("thinking_temperature", "think_close", "think_close_seq"):
+            self.assertNotIn(key, engine.requests[1][1])
+        text = {kind: "".join(e.text for k, e in events if k == "event" and e.kind == kind)
+                for kind in ("reasoning", "content")}
+        self.assertEqual(text, {"reasoning": "plan", "content": "answer"})
+
+    def test_mistral5_direct_answer_without_think_switches_to_answer_temperature(self):
+        from serve.models.mistral5 import ARGS, CALL, EOS, THINK, THINK_END, Mistral5
+
+        class Tok(ByteTokenizer):
+            SPECIALS = [THINK, THINK_END, CALL, ARGS, EOS]
+
+        tok = Tok()
+        engine = MockEngine(tok, ["first", " second" + EOS])
+        svc = Service(engine, tok, Mistral5().template(""), dialect=Mistral5())
+        request = {"temperature": 0.0, "thinking_temperature": 0.6}
+        events = list(svc.run(tok.encode("prompt"), True, None, 128, request, threading.Event()))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.6, 0.0])
+        self.assertEqual("".join(e.text for k, e in events if k == "event" and e.kind == "content"), "f second")
 
 
 if __name__ == "__main__":
