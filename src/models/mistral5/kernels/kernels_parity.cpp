@@ -410,6 +410,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
     return (f == KvFmt::Fp8 ? e4m3(c) : (float) (int8_t) c) * (double) s;
 }
 
+#include "idx_batch_parity.inc"
 #include "sdsa_store_parity.inc"
 
 void test_sdsa(KvFmt fmt) {
@@ -949,6 +950,7 @@ int main(int argc, char** argv) {
         expect(test_gate_norm_projection(), "gate norm and output projection as programmatic dependents");
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
+        test_idx_batch();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
