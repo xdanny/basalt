@@ -34,6 +34,37 @@ inline bool test_moe_ring() {
     auto* out = zeros<float>(R * K * W);
     ck("moe_ring buffers");
     bool ok = true;
+    // Check the grouped plan against a serial count sort, including ties spanning multiple warps.
+    for (int distinct : {0, 1, 3, 37, 512}) {
+        constexpr int N = 64 * K;
+        std::vector<int32_t> input(N, -1), counts(512), order;
+        std::vector<unsigned long long> addresses(512);
+        for (int e = 0; e < distinct; ++e) addresses[e] = 1ull + e, order.push_back(e);
+        for (int i = 0; distinct && i < (distinct == 1 ? 1 : N); ++i) {
+            input[i] = (i * 73 + 19) % distinct;
+            ++counts[input[i]];
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[a] > counts[b]; });
+        auto* choices = dev(input);
+        auto* local = zeros<unsigned long long>(512);
+        auto* remote = dev(addresses);
+        UvaSplit u{remote, 100, zeros<unsigned long long>(512), zeros<int32_t>(514),
+                   dev<int32_t>({-1}), zeros<int32_t>(N), zeros<int32_t>(N), zeros<uint8_t>(N)};
+        moe_ring(choices, 64, K, local, dx, W, 0, d->x, d->ids, &d->bell, seq, nullptr, false, nullptr, u);
+        const auto starts = host(u.start, 514);
+        const auto ptrs = host(u.ptr, 512);
+        const auto mask = host(u.mask, N);
+        ok &= host(u.ng, 1)[0] == distinct && !ring.load();
+        int offset = 0;
+        for (int g = 0; g < distinct; ++g) {
+            ok &= starts[g] == offset && ptrs[g] == addresses[order[g]];
+            offset += counts[order[g]];
+        }
+        ok &= starts[distinct] == offset && starts[distinct + 1] == offset;
+        for (int i = 0; i < N; ++i) ok &= mask[i] == (input[i] >= 0);
+        cudaFree(choices), cudaFree(local), cudaFree(remote);
+        cudaFree(u.ptr), cudaFree(u.start), cudaFree(u.ng), cudaFree(u.dst), cudaFree(u.tok), cudaFree(u.mask);
+    }
     auto publish = [&](int r, int layer, int offset) {
         moe_ring(di + offset * K, r, K, tab, dx + offset * W, W, layer, d->x, d->ids, &d->bell, seq, nullptr);
     };

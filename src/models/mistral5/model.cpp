@@ -695,7 +695,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.expert_profile = req.expert_profile;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
+    // Heat ages by accepted rows across all sessions. Retain more history for interleaved streams,
+    // capped at twice the solo interval so a new workload can still displace stale experts.
+    const bool batched = req.sessions > 1 && !req.route.tail_skip_share && !req.route.substitution_gap;
+    s.victim_half_life = batched ? 2 * kVictimHalfLife : kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
     s.route_tail_skip_share = req.route.tail_skip_share;
     s.route_substitution_gap = req.route.substitution_gap;
