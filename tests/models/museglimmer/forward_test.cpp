@@ -101,20 +101,38 @@ int main(int argc, char** argv) {
               "on one card the drafter's matrix, workspace and activation sit in the attention's rows");
         check(att_off < att_on && att_on - att_off > pp_on - pp_off,
               "attach_bytes skips drafter scratch and session buffers when drafting is off");
-        // A lone session can verify wide but drafts one block. Four sessions draft a full batch.
-        for (int sessions : {1, 4}) {
+        // Attention covers the entire verify window. A lone session drafts only one block.
+        // Fewer target heads let the head or drafter dominate the same wide allocation.
+        const auto check_sharing = [&](int sessions, int heads) {
+            mg::Pack sizing;
+            sizing.geo = g;
+            sizing.geo.n_head = heads;
             const int verify = sessions == 1 ? wide : mg::kRows;
             const int draft = sessions == 1 ? mg::kRows : mg::kBatchRows;
-            const uint64_t single = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, sessions, true, verify);
-            const uint64_t split = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, sessions, true, verify, false, -1, false, true);
-            const uint64_t target = core::cuda_malloc_bytes(mg::attn_scratch_floats(mg::kRows, g.n_head, g.hd) * 4);
+            const uint64_t single = mg::attach_bytes(sizing, 16384, mg::KvType::N4, sessions, true, verify);
+            const uint64_t split = mg::attach_bytes(sizing, 16384, mg::KvType::N4, sessions, true, verify, false, -1, false, true);
+            const uint64_t target = core::cuda_malloc_bytes(mg::attn_scratch_floats(mg::kBatchRows, heads, g.hd) * 4);
             const uint64_t block = core::cuda_malloc_bytes((uint64_t) mg::draft_attn_floats(g.draft, draft) * 4);
             const uint64_t head = core::cuda_malloc_bytes((uint64_t) mg::kBatchRows * g.vocab_rows() * 4);
             const uint64_t saved = target + block + head - std::max({target, block, head});
-            check(sessions == 1 ? head > std::max(target, block) : block > std::max(target, head),
-                  "the sizing cases exercise both head-dominated and drafter-dominated scratch");
-            check(split == single + saved + core::cuda_malloc_bytes(pp_split) - core::cuda_malloc_bytes(pp_on), sessions == 1 ? "one session shares both attention buffers with the head"
-                                                        : "four sessions share full-batch drafter scratch with the head");
+            if (heads == g.n_head)
+                check(sessions == 1 ? target > std::max(head, block) : target == block && target > head,
+                      "full-width target attention sets the shared allocation");
+            else
+                check(sessions == 1 ? head > std::max(target, block) : block > std::max(target, head),
+                      "the sizing cases exercise both head-dominated and drafter-dominated scratch");
+            // Only the single-card batch stages the segment tables for captured graphs.
+            const uint64_t meta = sessions == 1 ? 0 : core::cuda_malloc_bytes(sizeof(mg::BatchMeta) +
+                sessions * (g.n_layers * sizeof(mg::SegKv) + g.draft.layers * sizeof(kernels::DraftSegKv)));
+            const uint64_t prompt = core::cuda_malloc_bytes(mg::PromptPath::bytes(sizing.geo, true));
+            const uint64_t split_prompt = core::cuda_malloc_bytes(mg::PromptPath::bytes(sizing.geo, true, false, 0, false, 0, true));
+            check(split + meta + prompt == single + saved + split_prompt,
+                  sessions == 1 ? "one session shares both attention buffers with the head"
+                                : "four sessions share full-batch drafter scratch with the head");
+        };
+        for (int sessions : {1, 4}) {
+            check_sharing(sessions, g.n_head);
+            check_sharing(sessions, 8);
         }
         check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
         g.draft.layers = 0;
