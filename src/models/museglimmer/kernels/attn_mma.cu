@@ -36,6 +36,7 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    const BatchSliceGrp* grp_dev = nullptr;
     uint8_t grp_r0[kBatchRows] = {};
     uint8_t grp_rn[kBatchRows] = {};
     uint8_t grp_seg[kBatchRows] = {};
@@ -152,8 +153,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // strictly before the window's first position share the exact same cells; only the <= 2 boundary/tree tiles at the
     // end of the last chunk read per-row tree cells in parallel across warps.
     const int gi = (int) blockIdx.x, ch = (int) blockIdx.y, h = (int) blockIdx.z;
-    const int r0 = a.grp_r0[gi], rn = a.grp_rn[gi];
-    const SegKv cache = a.kv.c[a.grp_seg[gi]];
+    const auto* grp = a.grp_dev;
+    if (grp && gi >= grp->ngrp) return;
+    const int r0 = grp ? grp->r0[gi] : a.grp_r0[gi], rn = grp ? grp->rn[gi] : a.grp_rn[gi];
+    const SegKv cache = grp ? a.kv.c_dev[grp->seg[gi]] : a.kv.c[a.grp_seg[gi]];
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < rn; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
@@ -612,15 +615,16 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    const int nseg = d.kv.at.n > 0 ? d.kv.at.n : 1;
+    a.grp_dev = d.grp_dev;
+    const int nseg = d.grp_dev ? 0 : d.kv.at.n > 0 ? d.kv.at.n : 1;
     int max_seg = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
-    int ngrp = 0;
+    const int rg = d.grp_dev ? d.fixed_rg : max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    int ngrp = d.grp_dev ? d.grp_cap : 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
