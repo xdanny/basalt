@@ -554,23 +554,35 @@ bool run_swiglu_nvfp4_impl(const StqDenseMat& gate, const StqDenseMat& up, const
 
     const float* wscale = pair1_wscale_dev();
     const bool fused = gate.rate_n == up.rate_n;
+    // Dequantize several strips together, retaining only one strip of FP32 outputs.
+    // Balance the batches and keep all internal boundaries on complete strips.
     const size_t mat_bytes = align256(bk::nvfp4p::bytes(strip_max, K));
+    const int strips = (F + strip_max - 1) / strip_max;
+    const int fit = n_mat == 2 ? (int) std::min<size_t>(strips, w_pool_bytes / (2 * mat_bytes)) : 1;
+    const int batches = (strips + fit - 1) / fit;
+    const int batch_max = ((strips + batches - 1) / batches) * strip_max;
     uint8_t* w0 = w_pool;
-    uint8_t* w1 = (n_mat == 2) ? (w_pool + mat_bytes) : w_pool;
+    uint8_t* w1 = n_mat == 2 ? w_pool + bk::nvfp4p::bytes(batch_max, K) : w_pool;
 
     for (int f0 = 0; f0 < F; f0 += strip_max) {
         const int strip = std::min(strip_max, F - f0);
         float* g_out = sc.u_gu;
         float* u_out = sc.u_gu + (size_t) M * (size_t) strip;
         if (n_mat == 2) {
-            if (fused) {
-                launch_dequant_fp4(gate, &up, w0, w1, f0, strip, st);
-            } else {
-                launch_dequant_fp4(gate, nullptr, w0, nullptr, f0, strip, st);
-                launch_dequant_fp4(up, nullptr, w1, nullptr, f0, strip, st);
+            const int offset = f0 % batch_max;
+            const int batch = std::min(batch_max, F - f0 + offset);
+            if (!offset) {
+                if (fused) {
+                    launch_dequant_fp4(gate, &up, w0, w1, f0, batch, st);
+                } else {
+                    launch_dequant_fp4(gate, nullptr, w0, nullptr, f0, batch, st);
+                    launch_dequant_fp4(up, nullptr, w1, nullptr, f0, batch, st);
+                }
             }
-            fp4d::product(w0, wscale, strip, K, a_gate, gs_gate, M, g_out, strip, false, st);
-            fp4d::product(w1, wscale, strip, K, a_up, gs_up, M, u_out, strip, false, st);
+            const size_t codes = (size_t) offset * K / 2;
+            const size_t scales = (size_t) batch * K / 2 + (size_t) offset * K / 16;
+            fp4d::product(w0 + codes, wscale, strip, K, a_gate, gs_gate, M, g_out, strip, false, st, w0 + scales);
+            fp4d::product(w1 + codes, wscale, strip, K, a_up, gs_up, M, u_out, strip, false, st, w1 + scales);
         } else {
             launch_dequant_fp4(gate, nullptr, w0, nullptr, f0, strip, st);
             fp4d::product(w0, wscale, strip, K, a_gate, gs_gate, M, g_out, strip, false, st);
