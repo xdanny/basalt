@@ -13,6 +13,7 @@ Shared::~Shared() {
     }
     if (kv_copy) cudaStreamDestroy(kv_copy);
     if (draft_done) cudaEventDestroy(draft_done);
+    if (bmeta_h) cudaFreeHost(bmeta_h);
     for (void* p : bufs) cudaFree(p);
 }
 
@@ -26,6 +27,17 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
                 int verify_rows = kRows) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
+    if (blog && !split && kv_stage_slots == 0) {
+        s.meta_slots = std::min(sessions, bk::kWindowSegsMax);
+        const size_t count = (size_t) s.meta_slots * g.n_layers;
+        s.meta_bytes = sizeof(BatchMeta) + count * sizeof(SegKv)
+                     + (drafter ? (size_t) s.meta_slots * g.draft.layers * sizeof(bk::DraftSegKv) : 0);
+        s.bmeta = static_cast<BatchMeta*>(a(s.meta_bytes));
+        if (s.bmeta) {
+            s.bkv = reinterpret_cast<SegKv*>(s.bmeta + 1);
+            s.bdkv = reinterpret_cast<bk::DraftSegKv*>(s.bkv + count);
+        }
+    }
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -178,6 +190,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
                alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), main ? m.verify_rows() : kRows);
+    if (m.kv_host_vmm()) bmeta = nullptr;
+    if (ok && bmeta && cudaMallocHost((void**) &bmeta_h, kStage * meta_bytes) != cudaSuccess) ok = false;
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
