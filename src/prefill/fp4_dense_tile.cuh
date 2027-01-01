@@ -5,7 +5,7 @@
 // the up product of the same outputs), and the output is silu(s_gate g) (s_up u).  ADD: dst += the product.
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).  F32: SwiGLU's output
 // is FP32 (dst), stored from the accumulators as the plain product's is.
-template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
+template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32, bool FWHT>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
     constexpr int kWarpTokens = BT / 4, kMmaTokens = kWarpTokens / 16;
     constexpr int kSlabBytes = BT * kSlabRows * 2;
@@ -221,6 +221,69 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     const int t = token_begin + warp_m * kWarpTokens + i / 2, b = (row_begin + warp_n * 32) / 16 + (i & 1);
                     store_scale(t, b, 0);
                 }
+        if constexpr (!FWHT) return;
+    }
+
+    if constexpr (FWHT) {
+        // Only consumers remain. Reuse the dead TMA stages for 16 tokens per warp
+        // pair. Rotate each eight-row group to distribute fragment stores over banks.
+        static_assert(kBR == 128 && kConsumerWarps == 8 && 64 * kBR * sizeof(float) <= sizeof(Shared::a_codes));
+        auto* slab = reinterpret_cast<float*>(shared_bytes);
+        const int r = row_begin + 4 * lane;
+        float scale[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) scale[i] = __half2float(__ushort_as_half(p.svh[r + i]));
+        const float ws = *p.ws[0];
+#pragma unroll
+        for (int mm = 0; mm < kMmaTokens; ++mm) {
+            asm volatile("bar.sync 1, 256;" ::: "memory");
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int u = (lane >> 2) + 8 * h;
+                const int t = token_begin + warp_m * kWarpTokens + mm * 16 + u;
+                const float alpha = t < p.tokens ? __fmul_rn(p.gs[t], ws) : 0.0f;
+                float* sm = slab + (warp_m * 16 + u) * kBR + warp_n * 64 + 2 * (lane & 3);
+#pragma unroll
+                for (int f = 0; f < 8; ++f)
+                    *reinterpret_cast<float2*>(sm + 8 * (f ^ (u & 3))) =
+                        make_float2(__fmul_rn(acc[mm][f][2 * h], alpha), __fmul_rn(acc[mm][f][2 * h + 1], alpha));
+            }
+            asm volatile("bar.sync 1, 256;" ::: "memory");
+            // One warp owns the full transform. Stages 1 and 2 are local to
+            // each lane, stages 4 through 64 exchange the same four elements.
+#pragma unroll
+            for (int u = warp_n; u < 16; u += 2) {
+                const int t = token_begin + warp_m * kWarpTokens + mm * 16 + u;
+                if (t >= p.tokens) break;
+                const float* sm = slab + (warp_m * 16 + u) * kBR + ((4 * lane) ^ ((u & 3) * 8));
+                float a[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) a[i] = sm[i];
+#pragma unroll
+                for (int len = 1; len <= 2; len *= 2) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (i & len) continue;
+                        const float lo = a[i], hi = a[i + len];
+                        a[i] = __fadd_rn(lo, hi);
+                        a[i + len] = __fsub_rn(lo, hi);
+                    }
+                }
+#pragma unroll
+                for (int len = 1; len <= 16; len *= 2) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float o = __shfl_xor_sync(0xffffffffu, a[i], len);
+                        a[i] = (lane & len) ? __fsub_rn(o, a[i]) : __fadd_rn(a[i], o);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) a[i] = __fmul_rn(__fmul_rn(a[i], 0.08838834764831845f), scale[i]);
+                float* out = p.dst + (int64_t) t * p.ld + r;
+                *reinterpret_cast<float2*>(out) = make_float2(a[0], a[1]);
+                *reinterpret_cast<float2*>(out + 2) = make_float2(a[2], a[3]);
+            }
+        }
         return;
     }
 

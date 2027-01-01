@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -145,6 +146,7 @@ struct Params {
     float* q_gs;
     const float* q_g;
     int q_cols;
+    const uint16_t* svh;  // already offset to this strip
 };
 static_assert(offsetof(Params, a_codes) % 64 == 0 && sizeof(TmaDesc) % 64 == 0, "descriptors sit on the map boundary");
 
@@ -375,7 +377,7 @@ RereadShape reread_shape(int64_t rows, int64_t cols) {
     return {(unsigned) (padded(rows) / 8), 256, 0};
 }
 
-template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
+template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32, bool FWHT>
 void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s,
                  const uint8_t* scales = nullptr) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -384,7 +386,7 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(kernel<BT, SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
+        ck(cudaFuncSetAttribute(kernel<BT, SWIGLU, ADD, BF, F32, FWHT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
     const uint8_t* a = (const uint8_t*) act;
@@ -408,20 +410,20 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
     p.tokens = (int) tokens;
     p.tok_tiles = (int) ((tokens + kBT - 1) / kBT);
     const int64_t row_tiles = rows / loaded_rows;
-    kernel<BT, SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
+    kernel<BT, SWIGLU, ADD, BF, F32, FWHT><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
     ck(cudaGetLastError(), "product");
 }
 
-template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false, bool FWHT = false>
 void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s,
             const uint8_t* scales = nullptr) {
     // A short prompt needlessly moves at least half a tile of padding. Only shrink a single
     // block's token dimension, so the scale layout, row offsets and K reduction stay fixed.
 #if BASALT_CUDA_CC == 121
     if (tokens <= kBT / 2)
-        return launch_tile<kBT / 2, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s, scales);
+        return launch_tile<kBT / 2, SWIGLU, ADD, BF, F32, FWHT>(p, w0, w1, rows, K, act, tokens, s, scales);
 #endif
-    launch_tile<kBT, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s, scales);
+    launch_tile<kBT, SWIGLU, ADD, BF, F32, FWHT>(p, w0, w1, rows, K, act, tokens, s, scales);
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).
@@ -630,6 +632,18 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ld = ld;
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream, scales);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream, scales);
+}
+
+void product_fwht(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
+                  int64_t tokens, float* dst, int64_t ld, const uint16_t* svh, int64_t svh_row0, void* stream) {
+    check(w, w, rows, K, tokens, act, dst, ld, "product_fwht");
+    Params p{};
+    p.gs = gs;
+    p.ws[0] = w_scale;
+    p.dst = dst;
+    p.ld = ld;
+    p.svh = svh + svh_row0;
+    launch<false, false, false, false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,

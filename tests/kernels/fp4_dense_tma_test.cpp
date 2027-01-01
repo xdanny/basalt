@@ -524,6 +524,38 @@ int main(int argc, char** argv) {
     const auto hh = from_bf16(host_copy(yh, (size_t) T * R));
     const auto hres = host_copy(dres, (size_t) T * R);
 
+    // Compare the fused output to the same rounded product and a CPU butterfly.
+    // Include a scale offset, partial token tiles and inactive consumer warps.
+    std::vector<uint16_t> svh(R + 128, 0);
+    for (int r = 0; r < R; ++r) svh[128 + r] = (uint16_t) (0x3c00 + r);
+    auto* ds = dev_copy(svh);
+    for (int n : {1, 17, 127, 256, 257, (int) T}) {
+        fd::quantize(dx, n, K, K, act, gs, nullptr);
+        fd::product_fwht(dwg, dsc, R, K, act, gs, n, y2, R, ds, 128, nullptr);
+        const auto got = host_copy(y2, (size_t) n * R);
+        for (size_t base = 0; base < got.size(); base += 128) {
+            float a[128];
+            std::copy_n(hy.data() + base, 128, a);
+            for (int len = 1; len < 128; len *= 2)
+                for (int i = 0; i < 128; ++i) {
+                    if (i & len) continue;
+                    const float lo = a[i], hi = a[i + len];
+                    a[i] = lo + hi;
+                    a[i + len] = lo - hi;
+                }
+            for (int i = 0; i < 128; ++i) {
+                const float scale = 1.0f + (float) ((base + i) % R) / 1024.0f;
+                const float want = a[i] * 0.08838834764831845f * scale;
+                if (std::memcmp(&got[base + i], &want, sizeof(float))) {
+                    std::printf("product_fwht mismatch at n=%d index=%zu\n", n, base + i);
+                    return 1;
+                }
+            }
+        }
+    }
+    cudaFree(ds);
+    std::printf("product_fwht exact at 1, 17, 127, 256, 257 and 1100 tokens\n");
+
     double worst_plain = 0, worst_add = 0, worst_sw = 0, worst_q = 0;
     bool all_finite = true;
     for (int64_t t = 0; t < T; ++t) {
