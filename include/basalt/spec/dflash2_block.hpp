@@ -114,6 +114,18 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
     const bool has_conv = sh.conv_group > 0;
     constexpr bool fused = FusedGlue<Ops, X>;
     const int groups = sh.groups();
+    bool together = S > 1 && (sh.head_dim == 128 || sh.head_dim == 256);
+    for (int k = 1; k < S; ++k) together = together && segs[k].cap == segs[0].cap;
+    kernels::PrepSegs prep{};
+    if (together) {
+        prep.n = S;
+        for (int k = 0; k < S; ++k) {
+            prep.row0[k] = r0[k];
+            prep.cell0[k] = segs[k].pos_dev;
+            prep.cell_host[k] = segs[k].pos;
+        }
+        prep.row0[S] = R;
+    }
     // the dynamic convolution runs along each block's own rows into b.bh
     kernels::WindowSegs wsegs;
     wsegs.n = S;
@@ -149,7 +161,10 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
         for (int k = 0; k < S; ++k) {
             const Seg& g = segs[k];
             const size_t q0 = (size_t) r0[k];
-            kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * sh.n_kv * sh.head_dim, b.bv + q0 * sh.n_kv * sh.head_dim,
+            if (together) {
+                prep.kc[k] = g.dk[l];
+                prep.vc[k] = g.dv[l];
+            } else kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * sh.n_kv * sh.head_dim, b.bv + q0 * sh.n_kv * sh.head_dim,
                                      D.q_norm, D.k_norm, sh.eps, sh.rope, b.bpos + q0 * 3, g.B, sh.n_head, sh.n_kv,
                                      b.bqo + q0 * AQ, g.dk[l], g.dv[l], g.pos, s, sh.head_dim, false, g.cap, g.pos_dev);
             gs[k].k_cache = g.dk[l];
@@ -162,6 +177,9 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             gs[k].min_pos = std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
             gs[k].pos_dev = g.pos_dev;
         }
+        if (together)
+            kernels::attn_qk_prepare_segs(b.bq, b.bk, b.bv, D.q_norm, D.k_norm, sh.eps, sh.rope, b.bpos, sh.n_head,
+                                          sh.n_kv, b.bqo, prep, s, sh.head_dim, false, segs[0].cap);
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         if constexpr (fused) {
             kernels::gqa_window_attn_segs(b.bqo, sh.n_head, sh.n_kv, sh.head_dim, gs, S, b.battn, cells, nullptr, s, true,

@@ -68,7 +68,6 @@ struct DraftScratch {
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
-    int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
 };
 
@@ -84,15 +83,12 @@ struct DraftState {
     int64_t cells = 0;
     int64_t from = 0;                ///< the lowest position the rings hold for this conversation
     int64_t end = 0;                 ///< the position after the last committed row
-    int32_t* anchor = nullptr;       ///< device: the block's anchor
     int32_t* ids = nullptr;          ///< device [kRows]: the drafts
     float* conf = nullptr;           ///< device [kRows]: their chances
     int32_t* ids_h = nullptr;        ///< pinned copies
     float* conf_h = nullptr;
-    int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kRows], positions [kRows][3], a commit's positions
-    int32_t* pos_h = nullptr;
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
-    int32_t* blk = nullptr;          ///< device [4 kRows]: a lone session's block, its tokens [B], then its positions [B][3]
+    int32_t* blk = nullptr;          ///< device [4 kBatchRows]: one pass, tokens then triples of positions
     int32_t* blk_h = nullptr;        ///< its pinned staging
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
@@ -309,7 +305,6 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, 
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
-    s.tok = i(B), s.bpos = i(B * 3);
 }
 
 }  // namespace basalt::models::museglimmer
