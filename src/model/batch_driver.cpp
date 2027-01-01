@@ -58,6 +58,7 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     }
     BatchShared& sh = batch_shared();
     if (!batch_captured()) {
+        ++sh.stats.graphless;
         if (!batch_forward(v, err)) {
             {
                 core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the drain only
@@ -66,11 +67,14 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
             return {Status::Error, who + ": " + err};
         }
     } else if (core::CapturedGraph* g = sh.graphs.find(key)) {
+        ++sh.stats.hits;
         if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
     } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
+        ++sh.stats.seen;
         sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
     } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
+        ++sh.stats.graphless;
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
     } else {
         // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
@@ -106,8 +110,10 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
                 basalt::log::warn("basalt batch", "%s: a window's graph found no device memory: windows of its composition run without one",
                                   who.c_str());
             }
+            ++sh.stats.graphless;
             *seen = BatchShared::kGraphless;
         } else {
+            ++sh.stats.captures;
             sh.graphs.insert(std::move(key), std::move(fresh));
         }
     }

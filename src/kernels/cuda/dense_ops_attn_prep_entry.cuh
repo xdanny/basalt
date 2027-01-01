@@ -77,6 +77,18 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     check("attn_qk_prepare");
 }
 
+void attn_qk_prepare_segs_dev(const float* k, const float* v, const float* k_norm, float eps, const RopeSpec& rope,
+                              const int32_t* pos, int rows, int n_kv, const WindowSegs* at, const int32_t* const* cell0,
+                              const DraftSegKv* kv, int64_t cap, void* stream) {
+    const dim3 grid((unsigned) rows, (unsigned) n_kv);
+    const DevDraftSegs segs{at, cell0, kv};
+    launch_pdl(attn_qk_prepare_kernel<128, float, float, DevDraftSegs>, grid, dim3(128), 0, (cudaStream_t) stream,
+               (const float*) nullptr, k, v, (const float*) nullptr, k_norm, eps, rope_tables(rope), pos, 0, n_kv,
+               (float*) nullptr, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 128, cap, (const int32_t*) nullptr,
+               KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs_dev");
+}
+
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
                               float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {

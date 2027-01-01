@@ -94,8 +94,16 @@ struct Shared {
     int round_slots = 1;                                                 // active slots in the current round (round_begin)
     uint64_t blog_gen = 0;                                               // bumped on every write to `blog` (guards stale wide reads)
     model::BatchShared batch;
-    model::GraphLru<core::CapturedGraph> draft_batch_graphs{32};
-    model::GraphLru<uint8_t> draft_batch_seen{64};
+    BatchMeta* bmeta = nullptr;
+    SegKv* bkv = nullptr;
+    bk::DraftSegKv* bdkv = nullptr;
+    uint8_t* bmeta_h = nullptr;
+    size_t meta_bytes = 0;
+    int meta_slots = 0;
+    unsigned meta_next = 0;
+    model::BatchGraphStats draft_stats;
+    model::GraphLru<core::CapturedGraph> draft_batch_graphs{128};
+    model::GraphLru<uint8_t> draft_batch_seen{256};
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
@@ -186,6 +194,9 @@ protected:
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
     // A split submits the per-card graphs and optional head in split_window.
+    // A spilled layer's DMA nodes still hold per-session source addresses.
+    bool batch_key_per_seg() const override { return !sh_->bmeta; }
+    bool batch_key_sessions() const override { return !sh_->bmeta; }
     bool batch_captured() const override { return !m_.cut().split(); }
     bool batch_stage0_capable() const override {
         const bool two = m_.cut().cards() == 2;
