@@ -27,11 +27,6 @@ __device__ __forceinline__ void stf(float* p, float v) { *p = v; }
 __device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
 // no segment table: the call's rows are one window's
 struct NoPrepSegs {};
-struct DevDraftSegs {
-    const WindowSegs* at;
-    const int32_t* const* cell0;
-    const DraftSegKv* kv;
-};
 // device-resident segment table: shared metadata plus this layer's KV pointers at stride `kv_stride`
 struct DevPrepSegs {
     const AttnBatchMeta* meta = nullptr;
@@ -58,13 +53,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     int64_t seg_cell0 = cell0;
     if constexpr (!std::is_same_v<Segs, NoPrepSegs>) {
         int sk = 0;
-        if constexpr (std::is_same_v<Segs, DevDraftSegs>) {
-            sk = seg_of(*segs.at, (int) t);
-            seg_t = t - segs.at->row0[sk];
-            k_cache = (__half*) segs.kv[sk].k;
-            v_cache = (__half*) segs.kv[sk].v;
-            cell0_dev = segs.cell0[sk];
-        } else if constexpr (std::is_same_v<Segs, DevPrepSegs>) {
+        if constexpr (std::is_same_v<Segs, DevPrepSegs>) {
             const AttnBatchMeta& m = *segs.meta;
             while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
             seg_t = t - m.row0[sk];

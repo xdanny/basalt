@@ -93,22 +93,10 @@ __host__ __device__
 inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
     return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
 }
-struct BatchSliceGrp {
-    int32_t ngrp = 0;
-    uint8_t r0[kBatchRows] = {}, rn[kBatchRows] = {}, seg[kBatchRows] = {};
-};
-struct BatchMeta {
-    basalt::kernels::WindowSegs at;
-    BatchSliceGrp grp_swa, grp_glo;
-    const int32_t* cell0[basalt::kernels::kWindowSegsMax] = {};
-};
-
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
 struct KvSegs {
     basalt::kernels::WindowSegs at;
     SegKv c[basalt::kernels::kWindowSegsMax];
-    const basalt::kernels::WindowSegs* at_dev = nullptr;
-    const SegKv* c_dev = nullptr;
 };
 
 /// A tree window's key table (decode only): row r's kTreeSlots entries at tree + r * kTreeSlots are [0] w0, the window's
@@ -170,8 +158,6 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
-    const BatchSliceGrp* grp_dev = nullptr;
-    int grp_cap = 0, fixed_rg = 0;
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]

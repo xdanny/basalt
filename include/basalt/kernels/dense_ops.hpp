@@ -81,13 +81,6 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd = 256,
                      bool gated = true, int64_t cap = 0, const int32_t* cell0_dev = nullptr, KvInt8 q8 = {}, KvFar far_kv = {});
-struct DraftSegKv {
-    uint16_t *k, *v;
-};
-/// Commit a batch of 128-wide keys and values into rings selected on the device.
-void attn_qk_prepare_segs_dev(const float* k, const float* v, const float* k_norm, float eps, const RopeSpec& rope,
-                              const int32_t* pos, int rows, int n_kv, const WindowSegs* at, const int32_t* const* cell0,
-                              const DraftSegKv* kv, int64_t cap, void* stream);
 /// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256) reading segment bounds, positions and
 /// cache addresses from device memory (`meta`, `kv[k * kv_stride]`); bitwise one call per segment.
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
