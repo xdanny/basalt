@@ -350,7 +350,7 @@ private:
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
     float* window_logits(int head) const { return m_.sessions() > 1 && head > kRows ? sh_->blog : logits_; }
-    bool head_valid() const { return head_logits_ != sh_->blog || head_gen_ == sh_->blog_gen; }
+    bool head_valid() const { return head_logits_ == logits_ || head_gen_ == sh_->blog_gen; }
     core::HeadRows head_rows() const { return {head_logits_, stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
