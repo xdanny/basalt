@@ -317,9 +317,27 @@ EncodeFn encode_fn() {
 }
 
 // A byte matrix [rows][cols] (row stride `stride` bytes), box [box_r][box_c], into a kernel argument.
-TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, uint32_t box_c, uint32_t box_r,
+TmaDesc map_2d(int dev, const void* base, uint64_t cols, uint64_t rows, uint64_t stride, uint32_t box_c, uint32_t box_r,
                CUtensorMapSwizzle swizzle, CUtensorMapL2promotion promo, const char* what,
                CUtensorMapDataType type = CU_TENSOR_MAP_DATA_TYPE_UINT8) {
+    // A map describes addresses and geometry only. Keep the last device's maps local
+    // to the submitting thread. A collision simply encodes a new descriptor.
+    struct Entry {
+        const void* ptr;
+        uint64_t cols, rows, stride;
+        uint32_t box_c, box_r;
+        CUtensorMapSwizzle swizzle;
+        CUtensorMapL2promotion promo;
+        CUtensorMapDataType type;
+        int dev;
+        TmaDesc desc;
+    };
+    static thread_local Entry cache[128]{};
+    const uintptr_t key = (uintptr_t) base;
+    auto& e = cache[((key >> 8) ^ (key >> 16) ^ (key >> 23) ^ (rows >> 5) ^ box_c ^ (cols >> 4)) & 127];
+    if (e.ptr == base && e.cols == cols && e.rows == rows && e.stride == stride && e.box_c == box_c &&
+        e.box_r == box_r && e.swizzle == swizzle && e.promo == promo && e.type == type && e.dev == dev)
+        return e.desc;
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
         basalt::log::error("basalt", "fp4 dense: cuTensorMapEncodeTiled is unavailable");
@@ -335,6 +353,7 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
     }
     TmaDesc d;
     std::memcpy(&d, &m, sizeof d);
+    e = {base, cols, rows, stride, box_c, box_r, swizzle, promo, type, dev, d};
     return d;
 }
 
@@ -357,7 +376,8 @@ RereadShape reread_shape(int64_t rows, int64_t cols) {
 }
 
 template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
-void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s) {
+void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s,
+                 const uint8_t* scales = nullptr) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;
@@ -369,19 +389,19 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
     }
     const uint8_t* a = (const uint8_t*) act;
     const int64_t code_bytes = tokens * (K / 2);
-    p.a_codes = map_2d(a, K / 2, tokens, K / 2, 64, BT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation codes");
-    p.a_scales = map_2d(a + code_bytes, 256, padded(tokens) / kBT * (K / 256) * 16, 256, 256, BT / 16,
+    p.a_codes = map_2d(dev, a, K / 2, tokens, K / 2, 64, BT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation codes");
+    p.a_scales = map_2d(dev, a + code_bytes, 256, padded(tokens) / kBT * (K / 256) * 16, 256, 256, BT / 16,
                         CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation scales");
     const void* w[2] = {w0, w1};
     for (int b = 0; b < (SWIGLU ? 2 : 1); ++b) {
         const uint8_t* wb = (const uint8_t*) w[b];
-        p.b_codes[b] = map_2d(wb, K / 2, rows, K / 2, 64, loaded_rows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight codes");
-        p.b_scales[b] = map_2d(wb + rows * K / 2, 16, (uint64_t) rows * K / 256, 16, 16, 64, CU_TENSOR_MAP_SWIZZLE_NONE,
+        p.b_codes[b] = map_2d(dev, wb, K / 2, rows, K / 2, 64, loaded_rows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight codes");
+        p.b_scales[b] = map_2d(dev, scales ? scales : wb + rows * K / 2, 16, (uint64_t) rows * K / 256, 16, 16, 64, CU_TENSOR_MAP_SWIZZLE_NONE,
                                CU_TENSOR_MAP_L2_PROMOTION_NONE, "weight scales");
     }
     if constexpr ((SWIGLU && !F32) || BF) {   // the BF16 rows a block's tile is stored to (and, for the add, loaded from)
         const void* out = SWIGLU ? (const void*) p.hdst : (const void*) p.dst;
-        p.out = map_2d(out, (uint64_t) rows, (uint64_t) tokens, (uint64_t) p.ld * 2, kSlabRows, BT, CU_TENSOR_MAP_SWIZZLE_128B,
+        p.out = map_2d(dev, out, (uint64_t) rows, (uint64_t) tokens, (uint64_t) p.ld * 2, kSlabRows, BT, CU_TENSOR_MAP_SWIZZLE_128B,
                        CU_TENSOR_MAP_L2_PROMOTION_NONE, "output rows", CU_TENSOR_MAP_DATA_TYPE_UINT16);
     }
     p.K = (int) K;
@@ -393,14 +413,15 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
 }
 
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
-void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s) {
+void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K, const void* act, int64_t tokens, cudaStream_t s,
+            const uint8_t* scales = nullptr) {
     // A short prompt needlessly moves at least half a tile of padding. Only shrink a single
     // block's token dimension, so the scale layout, row offsets and K reduction stay fixed.
 #if BASALT_CUDA_CC == 121
     if (tokens <= kBT / 2)
-        return launch_tile<kBT / 2, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
+        return launch_tile<kBT / 2, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s, scales);
 #endif
-    launch_tile<kBT, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s);
+    launch_tile<kBT, SWIGLU, ADD, BF, F32>(p, w0, w1, rows, K, act, tokens, s, scales);
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).
@@ -600,15 +621,15 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
 }
 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens,
-             float* dst, int64_t ld, bool add, void* stream) {
+             float* dst, int64_t ld, bool add, void* stream, const uint8_t* scales) {
     check(w, w, rows, K, tokens, act, dst, ld, "product");
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
     p.dst = dst;
     p.ld = ld;
-    if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-    else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+    if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream, scales);
+    else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream, scales);
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,

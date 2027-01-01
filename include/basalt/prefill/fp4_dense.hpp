@@ -60,8 +60,9 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 
 /// dst[t * ld + r] (+)= gs[t] * (*w_scale) * sum_k w[r][k] x[t][k], r < rows, t < tokens.  w: planes of rows x K
 /// (nvfp4p::bytes); w_scale: the matrix's device FP32 scale.  add: dst += (the residual epilogue), else dst = .
+/// For a 128-row-aligned slice of a larger matrix, supply its scale plane separately.
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
-             int64_t tokens, float* dst, int64_t ld, bool add, void* stream);
+             int64_t tokens, float* dst, int64_t ld, bool add, void* stream, const uint8_t* scales = nullptr);
 
 /// product's Store into a BF16 dst (rounded once).
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
