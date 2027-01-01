@@ -24,10 +24,11 @@ namespace {
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false,
-                int verify_rows = kRows) {
+                int verify_rows = kRows, bool kv_host_vmm = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
-    if (blog && !split && kv_stage_slots == 0) {
+    // Only device-KV batches on one card replay with per-segment pointers staged on the device.
+    if (blog && !split && !kv_host_vmm) {
         s.meta_slots = std::min(sessions, bk::kWindowSegsMax);
         const size_t count = (size_t) s.meta_slots * g.n_layers;
         s.meta_bytes = sizeof(BatchMeta) + count * sizeof(SegKv)
@@ -141,7 +142,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     {
         Shared s;
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.has_stq, pack.mx8,
-                   kv_stage, slots, text_split, split, rows);
+                   kv_stage, slots, text_split, split, rows, kv_host_vmm);
         if (sessions > 1) lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.has_stq, pack.mx8, 0, 0, false, split);
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
@@ -189,8 +190,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), main ? m.verify_rows() : kRows);
-    if (m.kv_host_vmm()) bmeta = nullptr;
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(),
+               main ? m.verify_rows() : kRows, m.kv_host_vmm());
     if (ok && bmeta && cudaMallocHost((void**) &bmeta_h, kStage * meta_bytes) != cudaSuccess) ok = false;
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
