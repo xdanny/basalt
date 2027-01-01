@@ -144,7 +144,18 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     if (tree && first.cap_auto()) first.cap_record_draft_begin(s);
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
-    // The layers need B rows per block, but the head and selector only need the chosen prefixes.
+    // A single batched pass scores all mask rows. The selector walks forward,
+    // so the requested prefix is unchanged, and the graph can ignore ask lengths.
+    const bool uniform = !tree && !m_.cut().split() && act.size() <= (size_t) per;
+    if (uniform) {
+        total = 0;
+        for (auto& b : act) {
+            b.row = total;
+            total += B - 1;
+        }
+    }
+    const auto scored = [&](const Block& b) { return uniform ? B - 1 : b.drafts; };
+    // Multi-pass heads still score only the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
     const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     static const bool batch_graph_on = [] {
@@ -161,7 +172,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
         int r0[kernels::kWindowSegsMax + 1] = {};
         bool can_graph = batch_graph_on && !m_.cut().split();
-        for (int k = 0; k < S && can_graph; ++k) {
+        for (int k = 0; !uniform && k < S && can_graph; ++k) {
             const int i = act[a0 + (size_t) k].slot;
             can_graph = can_graph_draft(ss[i]->ds_->from, pos[i], dg.window);
         }
@@ -173,8 +184,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             ids[0] = anchors[i];
             std::fill(ids + 1, ids + B, dg.mask_id);
             fill_positions(input.blk_h + R + 3 * r0[k], B, pos[i]);
+            // The ring may begin after zero on a cache hit. Keep that lower
+            // bound in the graph key until the sliding window covers it.
+            const bool full = can_graph_draft(ds.from, pos[i], dg.window);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells,
-                      can_graph ? 0 : ds.from,
+                      can_graph && full ? 0 : ds.from,
                       can_graph ? (bpos + (size_t) r0[k] * 3) : nullptr};
         }
         if (cudaMemcpyAsync(tok, input.blk_h, (size_t) R * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess)
@@ -195,7 +209,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                     for (int k = 0; k < S; ++k) {
                         const Block& b = act[a0 + (size_t) k];
                         cudaMemcpyAsync(d.tmp + (size_t) (b.row - start) * E, d.x + (size_t) (r0[k] + 1) * E,
-                                        (size_t) b.drafts * E * 4, cudaMemcpyDeviceToDevice, s);
+                                        (size_t) scored(b) * E * 4, cudaMemcpyDeviceToDevice, s);
                     }
                     rows = d.tmp;
                 }
@@ -213,31 +227,38 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 }
                 const int row = b.row - base;
                 // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, tok + 1, dg.top_k, d.lp,
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, scored(b), (int) V, tok + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
                 const size_t pass0 = a - a % (size_t) per;
                 const int32_t* anchor = ss[act[pass0].slot]->ds_->blk + (a - pass0) * B;
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                                   anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                                   anchor, scored(b), ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             }
         };
         if (can_graph) {
             model::GraphLru<core::CapturedGraph>::Key key;
-            const uint64_t flags = (tree ? 1ull : 0ull) | (combine ? 2ull : 0ull) | (do_head ? 4ull : 0ull);
+            const uint64_t flags = (tree ? 1ull : 0ull) | (combine ? 2ull : 0ull) | (do_head ? 4ull : 0ull) |
+                                   (uniform ? 8ull : 0ull);
             key.push_back(flags);
             key.push_back((uint64_t) B);
             key.push_back((uint64_t) S);
-            key.push_back((uint64_t) a0);
-            key.push_back((uint64_t) start);
-            key.push_back((uint64_t) base);
-            key.push_back((uint64_t) Rh);
+            if (!uniform) {
+                key.push_back((uint64_t) a0);
+                key.push_back((uint64_t) start);
+                key.push_back((uint64_t) base);
+                key.push_back((uint64_t) Rh);
+            }
             const size_t key_a0 = (combine && do_head) ? 0 : a0;
             for (size_t a = key_a0; a < end; ++a) {
                 const Block& b = act[a];
                 const DraftState& ds = *ss[b.slot]->ds_;
                 key.push_back((uint64_t) (uintptr_t) ss[b.slot]);
-                key.push_back((uint64_t) b.drafts);
-                key.push_back((uint64_t) b.row);
+                if (uniform) {
+                    key.push_back((uint64_t) seg[a].min_pos);
+                } else {
+                    key.push_back((uint64_t) b.drafts);
+                    key.push_back((uint64_t) b.row);
+                }
                 key.push_back((uint64_t) (uintptr_t) ds.dk[0]);
                 key.push_back((uint64_t) (uintptr_t) ds.dv[0]);
             }
