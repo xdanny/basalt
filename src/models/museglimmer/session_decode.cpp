@@ -376,9 +376,12 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, sh_->blog);
-    if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
+    if (m_.cut().split()) {
+        ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+        if (ok && ds_ && !no_context(v)) batch_commit(v);
+    } else {
+        body(v.w.rows, v.w.rows, sh_->blog);
+    }
     view_ = nullptr;
     return ok;
 }
@@ -388,7 +391,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const Session* lead = static_cast<const Session*>(v.ss[0]);
-    const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
+    float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -401,7 +404,15 @@ void Session::batch_take(const model::BatchView& v, int i) {
     head_logits_ = logits_;
     head_gen_ = 0;
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    float* rows = blog + (size_t) (sg.row0 + sg.rows - h) * V;
+    // The drafter reuses hraw. The draw and any redraw can read this slice
+    // directly until the next write to the shared head.
+    if (!r.logits && !m_.cut().split()) {
+        head_logits_ = rows;
+        head_gen_ = sh_->blog_gen;
+        return;
+    }
+    cudaMemcpyAsync(logits_, rows, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
