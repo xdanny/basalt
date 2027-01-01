@@ -64,6 +64,10 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
              int64_t tokens, float* dst, int64_t ld, bool add, void* stream, const uint8_t* scales = nullptr);
 
+/// FP32 product followed by normalized 128-row Hadamard blocks and per-row FP16 scales.
+void product_fwht(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
+                  int64_t tokens, float* dst, int64_t ld, const uint16_t* svh, int64_t svh_row0, void* stream);
+
 /// product's Store into a BF16 dst (rounded once).
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream);

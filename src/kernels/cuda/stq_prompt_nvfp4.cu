@@ -438,18 +438,6 @@ void launch_dequant_fp4(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w
 
 // ---- Stage 3: Output Hadamard-128 * svh, and stripped SwiGLU + down Hadamard-128 -> BF16 + exact row amax ------------
 
-__global__ void __launch_bounds__(kHad) stq_prompt_nvfp4_out_inplace_kernel(
-    float* y, const uint16_t* svh, int row0, int64_t ld_y) {
-    __shared__ float sm[kHad];
-    bk::pdl_launch_dependents();
-    bk::pdl_wait();
-    const int t = (int) blockIdx.y;
-    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
-    const int r = row0 + r_local;
-    float* p = y + (size_t) t * (size_t) ld_y + (size_t) r;
-    *p = fwht128(*p, sm, (int) threadIdx.x) * __half2float(__ushort_as_half(svh[r]));
-}
-
 __global__ void __launch_bounds__(kHad) stq_prompt_nvfp4_swiglu_strip_kernel(
     const float* ug, const float* uu, const uint16_t* svh_g, const uint16_t* svh_u,
     int row0, int strip_rows, int total_rows,
@@ -521,10 +509,7 @@ bool run_single_nvfp4_strips(const StqDenseMat& m, const uint8_t* a_planes, cons
     for (int r0 = 0; r0 < total; r0 += strip_max) {
         const int strip = std::min(strip_max, total - r0);
         launch_dequant_fp4(m, nullptr, w_pool, nullptr, r0, strip, st);
-        fp4d::product(w_pool, wscale, strip, m.K, a_planes, gs, M, y + r0, ld_y, false, st);
-        bk::launch_pdl(stq_prompt_nvfp4_out_inplace_kernel, dim3((unsigned) (strip / kHad), (unsigned) M),
-                       dim3(kHad), 0, st, y, m.svh, r0, ld_y);
-        check_cuda_fp4("stq_prompt_nvfp4_out_inplace");
+        fp4d::product_fwht(w_pool, wscale, strip, m.K, a_planes, gs, M, y + r0, ld_y, m.svh, r0, st);
     }
     return true;
 }
