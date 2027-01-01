@@ -121,11 +121,6 @@ KvSegs Session::kv_segs(int l) const {
         s.c[0] = caches_[(size_t) l];
         return s;
     }
-    if (sh_->bmeta) {
-        s.at_dev = &sh_->bmeta->at;
-        s.c_dev = sh_->bkv + l * sh_->meta_slots;
-        return s;
-    }
     s.at = view_->w.device_segs();
     for (int i = 0; i < view_->n; ++i) s.c[i] = static_cast<const Session*>(view_->ss[i])->caches_[(size_t) l];
     return s;
@@ -332,12 +327,6 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        if (a.kv.at_dev) {
-            a.grp_dev = s.window > 0 ? &sh_->bmeta->grp_swa : &sh_->bmeta->grp_glo;
-            a.fixed_rg = !s.window && rows > 4 && m_.context() > 4096 ? 8 : 4;
-            const int n = std::min(rows, sh_->meta_slots);
-            a.grp_cap = n + (rows - n) / a.fixed_rg;
-        }
         // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
         a.max_keys = s.window > 0 ? s.window : std::max<int64_t>(1024, m_.context());

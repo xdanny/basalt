@@ -272,52 +272,14 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         return true;
     }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
-    const bool commit = ds_ && !no_context(v);
-    key.push_back(adapted_ ? 1 : 0);
-    key.push_back(commit ? 1 : 0);
-    if (sh_->bmeta) {
-        // The driver drains the batch stream before returning. Stage the current
-        // sessions before capture or replay, including the drafter's commit rings.
-        const int slots = sh_->meta_slots;
-        const size_t slot = sh_->meta_next++ % kStage;
-        auto* meta = reinterpret_cast<BatchMeta*>(sh_->bmeta_h + slot * sh_->meta_bytes);
-        auto* kv = reinterpret_cast<SegKv*>(meta + 1);
-        auto* dkv = reinterpret_cast<bk::DraftSegKv*>(kv + (size_t) slots * g_.n_layers);
-        meta->at = v.w.device_segs();
-        auto groups = [&](BatchSliceGrp& grp, int rg) {
-            grp.ngrp = 0;
-            for (int i = 0; i < v.n; ++i) {
-                const int end = meta->at.row0[i + 1];
-                for (int r = meta->at.row0[i]; r < end; r += rg) {
-                    const int j = grp.ngrp++;
-                    grp.r0[j] = (uint8_t) r;
-                    grp.rn[j] = (uint8_t) std::min(rg, end - r);
-                    grp.seg[j] = (uint8_t) i;
-                }
-            }
-        };
-        groups(meta->grp_swa, 4);
-        groups(meta->grp_glo, v.w.rows > 4 && m_.context() > 4096 ? 8 : 4);
-        for (int i = 0; i < v.n; ++i) {
-            const Session& peer = *static_cast<const Session*>(v.ss[i]);
-            meta->cell0[i] = x_->io + x_->R + meta->at.row0[i];
-            for (int l = 0; l < g_.n_layers; ++l) kv[l * slots + i] = peer.caches_[(size_t) l];
-            if (commit)
-                for (int l = 0; l < g_.draft.layers; ++l)
-                    dkv[l * slots + i] = {peer.ds_->dk[(size_t) l], peer.ds_->dv[(size_t) l]};
-        }
-        if (cudaMemcpyAsync(sh_->bmeta, meta, sh_->meta_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-            err = "batch metadata staging failed";
-            return false;
-        }
-    }
+    if (adapted_) key.push_back(1);
     if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
             key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
             key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
         }
     }
-    if (commit) {   // the drafter context's positions (batch_commit, in the graph)
+    if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
         cudaMemcpyAsync(sh_->draft.cpos, h, (size_t) v.w.rows * 3 * 4, cudaMemcpyHostToDevice, stream_);
@@ -326,19 +288,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
-    static const bool stats = [] {
-        const char* v = std::getenv("BASALT_MUSE_GRAPH_STATS");
-        return v && std::atoi(v) == 1;
-    }();
-    if (stats) {
-        const auto log = [](const char* name, const model::BatchGraphStats& a) {
-            basalt::log::info("basalt museglimmer", "%s graph hits=%llu captures=%llu seen=%llu graphless=%llu", name,
-                              (unsigned long long) a.hits, (unsigned long long) a.captures,
-                              (unsigned long long) a.seen, (unsigned long long) a.graphless);
-        };
-        log("verify", sh_->batch.stats);
-        log("draft", sh_->draft_stats);
-    }
     bool ok = synced == cudaSuccess;
     if (pipe_active_) {
         pipe_active_ = false;

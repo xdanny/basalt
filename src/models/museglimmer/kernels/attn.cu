@@ -36,11 +36,8 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ int row_seg(const KvSegs& kv, int row) {
-    return bk::seg_of(kv.at_dev ? *kv.at_dev : kv.at, row);
-}
 __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
-    return (kv.c_dev ? kv.c_dev : kv.c)[row_seg(kv, row)];
+    return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
 }
 
 // The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
@@ -70,7 +67,7 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const int r = blockIdx.y;
     if (r >= rows) return;
-    if (r + 1 < rows && row_seg(p.kv, r + 1) == row_seg(p.kv, r)) return;
+    if (r + 1 < rows && (p.kv.at.n == 0 || bk::seg_of(p.kv.at, r + 1) == bk::seg_of(p.kv.at, r))) return;
     const int64_t pos = p.pos[r];
     int64_t lo = p.sh.window > 0 ? pos - p.sh.window + 1 : 0;
     if (lo < pos - p.warm_keys) lo = pos - p.warm_keys;

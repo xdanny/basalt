@@ -48,12 +48,7 @@ struct BatchView {
 
 /// What every session of one model shares for its batch windows: the graphs by composition. A model keeps one beside its
 /// shared forward scratch; sessions that return the same one batch together.
-struct BatchGraphStats {
-    uint64_t hits = 0, captures = 0, seen = 0, graphless = 0;
-};
-
 struct BatchShared {
-    BatchGraphStats stats;
     /// The graphs kept: kGraphsPerSlot a slot, up to kGraphs (what a start charges for them is graph_cap(slots) x a graph's bytes).
     static constexpr size_t kGraphs = 128;
     static constexpr size_t kGraphsPerSlot = 16;

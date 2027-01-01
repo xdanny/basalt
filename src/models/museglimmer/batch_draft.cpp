@@ -231,14 +231,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             std::string gerr;
             if (core::CapturedGraph* g = sh.draft_batch_graphs.find(key)) {
-                ++sh.draft_stats.hits;
                 if (!g->launch(s, gerr)) return {model::Status::Error, "museglimmer: draft batch graph: " + gerr};
             } else if (uint8_t* seen = sh.draft_batch_seen.find(key); seen == nullptr) {
-                ++sh.draft_stats.seen;
                 sh.draft_batch_seen.insert(std::move(key), uint8_t(model::BatchShared::kSeenOnce));
                 pass();
             } else if (*seen == model::BatchShared::kGraphless || model::batch_capture_held().load(std::memory_order_relaxed)) {
-                ++sh.draft_stats.graphless;
                 pass();
             } else {
                 core::CapturedGraph fresh;
@@ -248,17 +245,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                     ok = fresh.end(s, gerr) && fresh.launch(s, gerr);
                 }
                 if (ok) {
-                    ++sh.draft_stats.captures;
                     sh.draft_batch_graphs.insert(std::move(key), std::move(fresh));
                 } else {
                     (void) cudaGetLastError();
-                    ++sh.draft_stats.graphless;
                     *seen = model::BatchShared::kGraphless;
                     pass();
                 }
             }
         } else {
-            ++sh.draft_stats.graphless;
             pass();
         }
         if (do_head && !tree) {
@@ -307,15 +301,6 @@ void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_
     wg::norm_pack(dacc, w.hidden_norm, dg.eps, E, R, dact, nullptr, s);
     DraftOps ops{w, g_, dact, nullptr, ws, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
-    if (sh_->bmeta) {
-        for (int l = 0; l < dg.layers; ++l) {
-            ops.kv(l, dact, dk, dv, R);
-            kernels::attn_qk_prepare_segs_dev(dk, dv, ops.layer(l).k_norm, sh.eps, sh.rope, cpos, R, sh.n_kv,
-                                              &sh_->bmeta->at, sh_->bmeta->cell0, sh_->bdkv + l * sh_->meta_slots,
-                                              ds_->cells, s);
-        }
-        return;
-    }
     kernels::PrepSegs ps{};
     ps.n = v.n;
     for (int i = 0; i < v.n; ++i) {

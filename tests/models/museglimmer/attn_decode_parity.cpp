@@ -279,44 +279,6 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     std::vector<uint16_t> got((size_t) rows * H * HD);
     ck(cudaMemcpy(got.data(), dact, got.size() * 2, cudaMemcpyDeviceToHost));
 
-    // Give the device-indexed launch only the staged segments and caches.
-    // Extra blocks past the last group must not touch the output.
-    if (nseg > 1) {
-        mg::Attn indexed = a;
-        indexed.kv = {};
-        indexed.fixed_rg = !cs.window && rows > 4 && max_keys > 4096 ? 8 : 4;
-        indexed.grp_cap = rows;
-        mg::BatchSliceGrp groups;
-        for (int i = 0; i < nseg; ++i) {
-            const int end = a.kv.at.row0[i + 1];
-            for (int r = a.kv.at.row0[i]; r < end; r += indexed.fixed_rg) {
-                const int j = groups.ngrp++;
-                groups.r0[j] = (uint8_t) r;
-                groups.rn[j] = (uint8_t) std::min(indexed.fixed_rg, end - r);
-                groups.seg[j] = (uint8_t) i;
-            }
-        }
-        mg::BatchSliceGrp* grp = nullptr;
-        mg::KvSegs* kv = nullptr;
-        ck(cudaMalloc(&grp, sizeof(groups)));
-        ck(cudaMalloc(&kv, sizeof(a.kv)));
-        ck(cudaMemcpy(grp, &groups, sizeof(groups), cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(kv, &a.kv, sizeof(a.kv), cudaMemcpyHostToDevice));
-        indexed.grp_dev = grp;
-        indexed.kv.at_dev = &kv->at;
-        indexed.kv.c_dev = kv->c;
-        ck(cudaMemset(dact, 0xff, got.size() * 2));
-        mg::attn_decode(indexed, rows, nullptr);
-        std::vector<uint16_t> staged(got.size());
-        ck(cudaMemcpy(staged.data(), dact, got.size() * 2, cudaMemcpyDeviceToHost));
-        if (staged != got) {
-            std::printf("FAIL device segments %s\n", cs.name);
-            ++g_failures;
-        }
-        ck(cudaFree(grp));
-        ck(cudaFree(kv));
-    }
-
     // Bitwise reference: run every single row alone with rows = 1 (RG = 1)
     std::vector<uint16_t> solo((size_t) rows * H * HD);
     for (int r = 0; r < rows; ++r) {
