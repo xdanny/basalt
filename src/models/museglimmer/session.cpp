@@ -261,6 +261,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
 }
 
 Session::~Session() {
+    discard_pending_tree();
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
     clear_graphs();

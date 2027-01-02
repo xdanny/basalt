@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -467,9 +468,29 @@ int main(int argc, char** argv) {
             std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=16 (RG=8)", kn);
             bench_decode(lbl, kt, 0, 65536, 16);
         }
-        return 0;
     }
-
+    auto invalid = [](auto call) {
+        try {
+            call();
+            ++g_failures;
+        } catch (const std::invalid_argument&) {}
+    };
+    auto measure = [](const char* name, size_t bytes, auto call) {
+        cudaEvent_t start, stop;
+        ck(cudaEventCreate(&start));
+        ck(cudaEventCreate(&stop));
+        for (int i = 0; i < 50; ++i) call();
+        ck(cudaEventRecord(start));
+        for (int i = 0; i < 1000; ++i) call();
+        ck(cudaEventRecord(stop));
+        ck(cudaEventSynchronize(stop));
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, stop));
+        const double us = ms * 1000.0 / 1000;
+        std::printf("bench %s: %.3f us | %.2f GB/s\n", name, us, bytes / (us * 1e3));
+        ck(cudaEventDestroy(start));
+        ck(cudaEventDestroy(stop));
+    };
     {
         constexpr int width = 6656;
         std::vector<float> input(32 * width), result(13 * width);
@@ -486,7 +507,8 @@ int main(int argc, char** argv) {
             rows.row[i] = 2 * i + i / 3;
             rows.pos[i] = 16384 + i;
         }
-        mg::gather_f32_rows(src, dst, width, rows, 13, positions, positions + 13, nullptr);
+        auto gather = [&](int w) { mg::gather_f32_rows(src, dst, w, 32, rows, 13, positions, positions + 13, nullptr); };
+        gather(width);
         ck(cudaMemcpy(result.data(), dst, result.size() * 4, cudaMemcpyDeviceToHost));
         ck(cudaMemcpy(host, positions, sizeof host, cudaMemcpyDeviceToHost));
         for (int i = 0; i < 13; ++i) {
@@ -495,49 +517,90 @@ int main(int argc, char** argv) {
             for (int j = 0; j < 3; ++j)
                 if (host[13 + 3 * i + j] != rows.pos[i]) ++g_failures;
         }
+        if (do_bench) measure("gather_f32_rows", 13 * (2 * width + 4) * 4, [&] { gather(width); });
+        invalid([&] { gather(0); });
+        invalid([&] { gather(-4); });
+        rows.row[12] = 32;
+        invalid([&] { gather(width); });
         ck(cudaFree(src));
         ck(cudaFree(dst));
         ck(cudaFree(positions));
     }
-    // Two layers with independent K/V, padded cells, wraparound and a skipped segment.
+    // PooledKv packs layers side by side at each position. Leave padding and an unused segment
+    // intact, wrap the ring and compare the entire allocation against solo and host copies.
     {
+        constexpr int bytes[] = {512, 272, 256, 144};
+        constexpr int cap = 16, stride = 4, layers = 4, pitch = 1216;
         mg::TreeCompactBatch batch;
-        batch.kv_stride = 4;
-        batch.n_layers = 2;
+        batch.kv_stride = stride;
+        batch.n_layers = layers;
         batch.n_slots = 3;
-        uint32_t input[8][2][16], output[8][2][16];
-        uint32_t* gpu = nullptr;
-        ck(cudaMalloc(&gpu, sizeof input));
-        mg::SegKv seg[8];
-        for (int i = 0; i < 8; ++i) {
-            for (int k = 0; k < 32; ++k) input[i][k / 16][k % 16] = (uint32_t) (i * 32 + k);
-            seg[i] = {gpu + 32 * i, gpu + 32 * i + 16, 8, 8, 8};
+        std::mt19937 gen(49);
+        std::vector<uint8_t> expected(stride * 2 * cap * pitch), output(expected.size());
+        for (auto& x : expected) x = (uint8_t) gen();
+        uint8_t *gpu = nullptr, *solo = nullptr;
+        ck(cudaMalloc(&gpu, expected.size()));
+        ck(cudaMalloc(&solo, expected.size()));
+        ck(cudaMemcpy(gpu, expected.data(), expected.size(), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(solo, gpu, expected.size(), cudaMemcpyDeviceToDevice));
+        mg::SegKv seg[layers * stride];
+        for (int l = 0, offset = 0; l < layers; offset += bytes[l++]) {
+            batch.cell_bytes[l] = bytes[l];
+            for (int i = 0; i < stride; ++i) {
+                auto* k = gpu + 2 * i * cap * pitch + offset;
+                seg[l * stride + i] = {k, k + cap * pitch, cap, pitch, pitch};
+            }
         }
-        ck(cudaMemcpy(gpu, input, sizeof input, cudaMemcpyHostToDevice));
         mg::SegKv* dev = nullptr;
         ck(cudaMalloc(&dev, sizeof seg));
         ck(cudaMemcpy(dev, seg, sizeof seg, cudaMemcpyHostToDevice));
         batch.dev_kv = dev;
-        batch.cell_bytes[0] = batch.cell_bytes[1] = 4;
-        for (int i = 0; i < 3; ++i) {
-            batch.seg_idx[i] = i == 2 ? 3 : i;
-            batch.w0[i] = 6;
-            batch.len[i] = 3;
-            batch.path[i][1] = 2;
-            batch.path[i][2] = 5;
+        for (int i = 0; i < batch.n_slots; ++i) {
+            mg::TreeCompact one;
+            one.n = layers;
+            const int slot = batch.seg_idx[i] = i == 2 ? 3 : i;
+            one.w0 = batch.w0[i] = 14 - i;
+            one.len = batch.len[i] = 4;
+            one.path[0] = 0;
+            one.path[1] = batch.path[i][1] = 2;
+            one.path[2] = batch.path[i][2] = 5;
+            one.path[3] = batch.path[i][3] = 7;
+            for (int l = 0, offset = 0; l < layers; offset += bytes[l++]) {
+                one.cell_bytes[l] = bytes[l];
+                auto* k = solo + 2 * slot * cap * pitch + offset;
+                one.c[l] = {k, k + cap * pitch, cap, pitch, pitch};
+                for (int side : {0, 1}) {
+                    auto* base = expected.data() + (2 * slot + side) * cap * pitch + offset;
+                    for (int j = 1; j < one.len; ++j)
+                        std::memcpy(base + (one.w0 + j) % cap * pitch, base + (one.w0 + one.path[j]) % cap * pitch, bytes[l]);
+                }
+            }
+            mg::tree_compact(one, nullptr);
         }
         mg::tree_compact_batch(batch, nullptr);
-        ck(cudaMemcpy(output, gpu, sizeof output, cudaMemcpyDeviceToHost));
-        for (int i = 0; i < 8; ++i)
-            for (int j = 0; j < 2; ++j)
-                if (i % 4 != 2) {
-                    input[i][j][14] = input[i][j][0];
-                    input[i][j][0] = input[i][j][6];
-                }
-        if (std::memcmp(input, output, sizeof input)) ++g_failures;
+        for (auto* ptr : {gpu, solo}) {
+            ck(cudaMemcpy(output.data(), ptr, output.size(), cudaMemcpyDeviceToHost));
+            if (expected != output) ++g_failures;
+        }
+        if (do_bench)
+            measure("tree_compact_batch", 3 * 3 * 2 * 2 * (512 + 272 + 256 + 144), [&] { mg::tree_compact_batch(batch, nullptr); });
+        auto bad = batch;
+        bad.n_slots = -1;
+        invalid([&] { mg::tree_compact_batch(bad, nullptr); });
+        bad = batch;
+        bad.cell_bytes[2] = 7;
+        invalid([&] { mg::tree_compact_batch(bad, nullptr); });
+        bad = batch;
+        bad.seg_idx[0] = stride;
+        invalid([&] { mg::tree_compact_batch(bad, nullptr); });
+        bad = batch;
+        bad.len[1] = 33;
+        invalid([&] { mg::tree_compact_batch(bad, nullptr); });
         ck(cudaFree(dev));
         ck(cudaFree(gpu));
+        ck(cudaFree(solo));
     }
+    if (do_bench) return g_failures ? 1 : 0;
     uint32_t seed = 1000;
     for (mg::KvType kt : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8, mg::KvType::N4}) {
         const char* kn = mg::kv_name(kt);

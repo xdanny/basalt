@@ -412,11 +412,17 @@ int main(int argc, char** argv) {
     // Keep the additional one-row test on one card, separate from the eight-slot split's memory budget.
     if (split) return g_failures ? 1 : 0;
     const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-    const bool crowded = !loaded.pack().mx8 && !loaded.pack().has_stq && loaded.geo().draft.block == 16 &&
-                         !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
-    std::vector<int32_t> generated[kSlots];
-    if (crowded) {
+    const bool trees = !loaded.pack().mx8 && !loaded.pack().stq_trunk() && loaded.geo().draft.block == 16 &&
+                       !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
+    const bool crowded = trees && s[0]->full_draft_windows(16);
+    auto verify_trees = [&] {
+        for (int slots : {2, 3, 4}) check(s[0]->packed_draft_rows(slots) == 32 / slots, "packed tree budget");
+        std::vector<int32_t> generated[kSlots];
+        kernels::SamplerParams sample[kSlots];
         for (int i = 0; i < kSlots; ++i) {
+            sample[i].seed = 42 + i;
+            sample[i].temperature = 0.7f;
+            sample[i].top_k = 32;
             model::DecodeRequest init;
             init.tokens = prompts[i].data();
             init.n_tokens = (int) prompts[i].size();
@@ -426,50 +432,76 @@ int main(int argc, char** argv) {
             generated[i].push_back(next[i]);
         }
         std::vector<float> final_logits((size_t) started.model->desc().n_vocab), copied(final_logits.size());
+        size_t sampled_from[kSlots] = {};
         for (int round = 0; round < 10; ++round) {
-            int ask[] = {7, 7, 7, 7}, accepted[] = {-1, -1, -1, -1}, kept[kSlots];
-            int32_t nodes[kSlots][8] = {}, draws[kSlots][8] = {};
-            for (int i = 0; i < kSlots; ++i) s[i]->set_draft_tree(round % 2 == 0 || i % 2 == 0);
-            need(s[0]->draft_batch(s.data(), next, pos, ask, kSlots), "tree drafts");
-            for (int i = 0; i < kSlots; ++i) {
-                int len = 0;
-                nodes[i][0] = next[i];
-                need(s[i]->draft_end(nodes[i] + 1, conf[i], 7, len, {}), "tree draft_end");
-                check(len == 7, "eight verify rows");
-                w[i] = {};
-                w[i].tokens = nodes[i], w[i].n_tokens = len + 1, w[i].pos = pos[i];
-                w[i].row_tokens = draws[i], w[i].tree_accepted = accepted + i;
+            const int slots = round < 4 ? 2 : round < 6 ? 3 : 4;
+            const int budget = 32 / slots;
+            const bool sampled = round >= 7;
+            int ask[kSlots], accepted[kSlots], kept[kSlots];
+            int32_t nodes[kSlots][16] = {}, draws[kSlots][16] = {};
+            const int count = slots == 2 ? 4 : slots;
+            for (int i = 0; i < count; ++i) {
+                ask[i] = budget - 1;
+                accepted[i] = -1;
+                s[i]->set_draft_tree(round != 6 || i % 2 == 0);
+                if (round == 7) sampled_from[i] = generated[i].size();
+                sample[i].counter = generated[i].size();
             }
-            w[0].logits = final_logits.data();
-            need(s[0]->decode_batch(s.data(), w, kSlots), "tree verify");
-            for (int i = 0; i < kSlots; ++i) {
-                check((accepted[i] >= 0) == (round % 2 == 0 || i % 2 == 0), "tree and linear selection");
-                int len = accepted[i] + 1;
-                if (!len) {
-                    len = 1;
-                    while (len < 8 && nodes[i][len] == draws[i][len - 1]) ++len;
+            // Prepare both offers first. Verify disjoint pairs back to back with alternating leaders.
+            for (int j = 0; j < count; j += slots) {
+                need(s[j]->draft_batch(s.data() + j, next + j, pos + j, ask + j, slots), "tree drafts");
+                for (int i = j; i < j + slots; ++i) {
+                    int len = 0;
+                    nodes[i][0] = next[i];
+                    need(s[i]->draft_end(nodes[i] + 1, conf[i], ask[i], len, {}), "tree draft_end");
+                    check(len == budget - 1, "full tree budget at " + std::to_string(slots) + " slots");
+                    w[i] = {};
+                    w[i].tokens = nodes[i], w[i].n_tokens = len + 1, w[i].pos = pos[i];
+                    w[i].row_tokens = draws[i], w[i].tree_accepted = accepted + i;
+                    if (sampled) w[i].sampling = sample + i;
                 }
-                kept[i] = len;
-                generated[i].insert(generated[i].end(), draws[i], draws[i] + len);
-                next[i] = draws[i][len - 1];
-                pos[i] += len;
             }
-            need(s[0]->copy_logits(kept[0] - 1, copied.data()), "tree copy_logits");
-            check(final_logits == copied, "tree final logits use the selected path");
-            float logp[8 * kernels::kLogprobStride] = {};
-            need(s[0]->row_logprobs(0, kept[0], draws[0], 0, logp), "tree row_logprobs");
-            for (int j = 0; j < kept[0]; ++j) {
-                int32_t redraw = -1;
-                need(s[0]->resample_row(j, nullptr, nullptr, redraw), "tree resample");
-                check(redraw == draws[0][j], "greedy redraw follows the path");
+            for (int j = 0; j < count; j += slots) {
+                const int start = slots == 2 && round % 2 ? 2 - j : j;
+                w[start].logits = final_logits.data();
+                need(s[start]->decode_batch(s.data() + start, w + start, slots), "tree verify");
+                for (int i = start; i < start + slots; ++i) {
+                    check((accepted[i] >= 0) == (round != 6 || i % 2 == 0), "tree and linear selection");
+                    int len = accepted[i] + 1;
+                    if (!len) {
+                        len = 1;
+                        while (len < budget && nodes[i][len] == draws[i][len - 1]) ++len;
+                    }
+                    kept[i] = len;
+                    generated[i].insert(generated[i].end(), draws[i], draws[i] + len);
+                    next[i] = draws[i][len - 1];
+                    pos[i] += len;
+                }
+                auto& lead = *s[start];
+                need(lead.copy_logits(kept[start] - 1, copied.data()), "tree copy_logits");
+                check(final_logits == copied, "tree final logits use the selected path");
+                float logp[16 * kernels::kLogprobStride] = {};
+                need(lead.row_logprobs(0, kept[start], draws[start], 0, logp), "tree row_logprobs");
+                check(!lead.row_logprobs(INT32_MAX, 2, draws[start], 0, logp).ok(), "reject overflowing row range");
+                for (int k = 0; k < kept[start]; ++k) {
+                    int32_t redraw = -1;
+                    need(lead.resample_row(k, nullptr, nullptr, redraw), "tree resample");
+                    check(redraw == draws[start][k], "redraw follows the path");
+                }
+                if (round == 0) {
+                    model::ModelSession* dup[] = {&lead, &lead};
+                    check(!lead.decode_kept(dup, kept + start, 2).ok(), "duplicate rejected before commit");
+                }
+                if (round == 2 && !j) continue;   // the other pair must settle this group before staging
+                if (round == 5) lead.kv_trim(pos[start]);
+                else need(lead.decode_kept(s.data() + start, kept + start, slots), "commit paths");
             }
-            need(s[0]->decode_kept(s.data(), kept, kSlots), "commit paths");
         }
-    }
-    s.clear();
-    started.sessions.clear();
-    started.model.reset();
-    if (crowded) {
+        s[0]->kv_trim(0);
+        check(!s[0]->copy_logits(0, copied.data()).ok(), "trim drops borrowed logits");
+        s.clear();
+        started.sessions.clear();
+        started.model.reset();
         auto plain = req;
         plain.draft = false;
         plain.spec = 0;
@@ -483,15 +515,32 @@ int main(int argc, char** argv) {
             int32_t id = 0;
             r.tokens = prompts[i].data();
             r.n_tokens = (int) prompts[i].size();
-            r.next_token = &id;
-            for (int32_t expected : generated[i]) {
+            for (size_t j = 0; j < generated[i].size(); ++j) {
+                sample[i].counter = j;
+                if (j >= sampled_from[i]) r.sampling = sample + i;
+                r.next_token = &id;
                 need(session.decode_window(r), "spec 0 step");
-                check(id == expected, "tree matches spec 0");
+                check(id == generated[i][j], "tree matches spec 0");
                 r.pos += r.n_tokens;
                 r.tokens = &id;
                 r.n_tokens = 1;
             }
         }
+    };
+    if (trees) {
+        verify_trees();
+        req.kv = "int8";
+        need(a->start(req, started), "start INT8 KV");
+        for (auto& session : started.sessions) {
+            need(session->prepare(), "prepare INT8");
+            s.push_back(session.get());
+        }
+        verify_trees();
+        req.kv.clear();
+    } else {
+        s.clear();
+        started.sessions.clear();
+        started.model.reset();
     }
     req.sessions = crowded ? 25 : 16;
     const auto large = a->start(req, started);

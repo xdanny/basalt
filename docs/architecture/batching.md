@@ -72,8 +72,8 @@ elastic KV beside a prompt read); it keeps its place.
 Single-card Muse Glimmer with NVFP4 weights, NVFP4, INT8 or FP16 KV and a full DFlash block budgets eight rows
 per slot for four active slots, ten for three and sixteen for two. A reading slot keeps the ordinary planner.
 
-With device-resident INT8 or FP16 KV and no adapters, an unconstrained slot can verify an eight-node tree
-including its anchor. Grammar and penalty slots can share the window with linear drafts. The attention table
+With device-resident INT8 or FP16 KV and no adapters, an unconstrained slot can verify a tree with up to
+sixteen nodes at two slots, ten at three or eight at four, including the anchor. Grammar and penalty slots can share the window with linear drafts. The attention table
 maps a node's ancestors to their cache cells. Sampling counters follow depth. After the draw, the accepted
 path selects the borrowed logits and the rows the server keeps. A single grid compacts those cache cells
 across layers and slots, then the drafter projects the kept rows together. Linear-only rounds still project

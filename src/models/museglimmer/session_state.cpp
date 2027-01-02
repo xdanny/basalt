@@ -73,6 +73,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    discard_pending_tree();
     keep_before(pos);
     mirrored_ = 0;
     cells_valid_ = std::min(cells_valid_, std::max<int64_t>(pos, 0));
@@ -133,7 +134,7 @@ bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyP
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
     const auto* src = dynamic_cast<const Session*>(&from);
     core::CellCopyPlan plan;
-    return src != nullptr && cells_plan(*src, positions, plan);
+    return src && flush_pending_tree_commit().ok() && src->flush_pending_tree_commit().ok() && cells_plan(*src, positions, plan);
 }
 
 model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
@@ -266,6 +267,7 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    discard_pending_tree();
     keep_before(0);
     mirrored_ = 0;
     cells_valid_ = 0;
@@ -339,7 +341,13 @@ void Session::evict_graphs(uint64_t keep_bucket) {
 }
 
 void Session::kv_trim(int64_t positions) {
-    if (!flush_pending_tree_commit().ok()) {
+    if (positions <= 0) {
+        discard_pending_tree();
+        head_rows_ = 0;
+        has_tree_path_ = false;
+        batch_logits_ = nullptr;
+    } else if (!flush_pending_tree_commit().ok() ||
+               (sh_->commit_pending && cudaStreamSynchronize(stream_) != cudaSuccess)) {
         stale_ = true;
         return;
     }
@@ -348,7 +356,11 @@ void Session::kv_trim(int64_t positions) {
     cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
     nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
-        cudaStreamSynchronize(stream_);
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            stale_ = true;
+            return;
+        }
+        stale_ = false;
         if (alone()) split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region

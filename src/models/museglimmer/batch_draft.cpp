@@ -100,10 +100,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1;
-    const bool batched = count >= 2 && count <= 4 && !m_.kv_host_vmm() && !m_.cut().split() && !m_.adapters() &&
-                         !m_.pack().mx8 && !m_.pack().stq_trunk() && (m_.kv_type() == KvType::I8 || m_.kv_type() == KvType::F16);
-    for (int i = 0; i < count; ++i)
-        if (auto result = ss[i]->flush_pending_tree_commit(); !result.ok()) return result;
+    const bool batched = count >= 2 && count <= 4;
+    if (auto result = flush_pending_tree_commit(); !result.ok()) return result;
     // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
     // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
     // (DFlash, arXiv 2602.06036, table 8); the drafts change, never the output.
@@ -127,7 +125,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         // A batch needs only the requested prefix. A solo tree scores the whole block.
         int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
-        act.push_back({i, drafts, total, batched && x.draft_tree_enabled_ && drafts >= 7});
+        act.push_back({i, drafts, total, batched && x.can_batch_tree() && x.draft_tree_enabled_ && drafts >= 7});
         note_written(ds, pos[i] + B);   // the block's own keys go into the ring
         total += tree ? B - 1 : drafts;
     }
@@ -153,7 +151,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaStreamWaitEvent(s, peer.draft_ready_, 0) != cudaSuccess)
             return {model::Status::Error, "museglimmer: a draft stream dependency failed"};
     }
-    cudaStreamWaitEvent(s, sh.draft_done, 0);
+    if (cudaStreamWaitEvent(s, sh.draft_done, 0) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: drafter dependency failed"};
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
     const bool solo = tree && first.graphs_drafts();
@@ -244,7 +243,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 const int32_t* anchor = ss[act[pass0].slot]->ds_->blk + (a - pass0) * B;
                 if (b.is_tree) {
                     bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ,
-                                       dg.rank, anchor, 7, 8, ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+                                       dg.rank, anchor, std::min(b.drafts, kRows - 1), std::min(b.drafts + 1, kRows),
+                                       ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                     continue;
                 }
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
@@ -320,9 +320,16 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         }
     }
     if (tree) cudaMemcpyAsync(first.ds_->tree_h, first.ds_->tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
-    cudaEventRecord(sh.draft_done, s);
+    if (cudaEventRecord(sh.draft_done, s) != cudaSuccess) {
+        if (cudaStreamSynchronize(s) != cudaSuccess) sh.batch_stage_broken = true;
+        return {model::Status::Error, "museglimmer: draft event failed"};
+    }
     // each session's draft_end syncs its own stream: it waits for the passes
-    for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
+    for (size_t a = 1; a < act.size(); ++a)
+        if (cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0) != cudaSuccess) {
+            if (cudaStreamSynchronize(s) != cudaSuccess) sh.batch_stage_broken = true;
+            return {model::Status::Error, "museglimmer: draft dependency failed"};
+        }
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
     for (const Block& b : act) {

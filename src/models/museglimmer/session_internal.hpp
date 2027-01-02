@@ -76,6 +76,8 @@ struct HeldVideo {
     std::future<bool> reading;   // last: its end waits for the read, which writes the others
 };
 
+class Session;
+
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
 // returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
@@ -123,6 +125,9 @@ struct Shared {
     model::GraphLru<core::CapturedGraph> draft_batch_graphs{model::BatchShared::kGraphs};
     model::GraphLru<uint8_t> draft_batch_seen{model::BatchShared::kSeen};
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
+    Session* pending_sessions[kTreeBatchMaxSlots] = {};
+    int pending_count = 0;
+    bool commit_pending = false;
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
     uint64_t kv_cap_bytes = 0;
@@ -208,10 +213,10 @@ public:
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
-        if ((slots < 2 || slots > 4) || (slots == 2 && m_.kv_type() == KvType::N4) ||
-            m_.kv_host_vmm() || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().stq_trunk() ||
-            (m_.kv_type() != KvType::N4 && m_.kv_type() != KvType::I8 && m_.kv_type() != KvType::F16) || max_window() != kRows || m_.flags().spec != kRows ||
-            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+        if (slots < 2 || slots > 4 || m_.flags().spec != kRows) return 0;
+        if (m_.kv_type() != KvType::N4) return can_batch_tree() ? 2 * kRows / slots : 0;
+        if (slots == 2 || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+            max_window() != kRows || g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
         return 2 * kRows / slots;
     }
 
@@ -480,7 +485,11 @@ private:
         int32_t tokens[kBatchRows] = {};
     } pending_;
     bool finish_trees(const model::BatchView& v);
-    model::Result flush_pending_tree_commit();
+    bool can_batch_tree() const;
+    void discard_pending_tree();
+    model::Result flush_pending_tree_commit() const;
+    model::Result acquire_scratch();
+    bool tree_copy_failed_ = false;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     cudaEvent_t pipe_ev_ = nullptr;
