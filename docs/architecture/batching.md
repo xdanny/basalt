@@ -64,7 +64,7 @@ With more slots than rows each may take the cap and the windows are packed first
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
 elastic KV beside a prompt read); it keeps its place.
 
-With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a full DFlash block packs up to eight
+With four active slots, single-card Muse Glimmer with NVFP4 weights, NVFP4 or INT8 KV and a full DFlash block packs up to eight
 rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
 32 rows. A reading slot keeps the ordinary planner.
 

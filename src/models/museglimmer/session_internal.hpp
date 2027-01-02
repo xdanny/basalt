@@ -178,7 +178,7 @@ public:
     // Keep an even block per slot, including the anchor, so a steady round takes one drafter pass.
     bool short_blocks(int slots) const {
         return slots >= kOneRowSlots && slots <= 24 && slots <= batch_rows() / kBlockStep &&
-               !m_.cut().split() && !m_.adapters() && !m_.pack().mx8 && !m_.pack().has_stq &&
+               !m_.cut().split() && !m_.adapters() && !m_.pack().mx8 && !m_.pack().stq_trunk() &&
                !m_.kv_host_vmm() && m_.kv_type() == KvType::F16 && max_window() == kRows && g_.draft.block == kRows;
     }
     int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
@@ -202,8 +202,8 @@ public:
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
-        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
-            m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().stq_trunk() ||
+            (m_.kv_type() != KvType::N4 && m_.kv_type() != KvType::I8) || max_window() != kRows || m_.flags().spec != kRows ||
             g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
         return 2 * kRows / slots;
     }
