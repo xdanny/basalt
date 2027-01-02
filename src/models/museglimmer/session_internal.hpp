@@ -101,7 +101,6 @@ struct Shared {
     size_t meta_bytes = 0;
     int meta_slots = 0;
     unsigned meta_next = 0;
-    model::BatchGraphStats draft_stats;
     model::GraphLru<core::CapturedGraph> draft_batch_graphs{128};
     model::GraphLru<uint8_t> draft_batch_seen{256};
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)

@@ -34,10 +34,6 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.meta_bytes = sizeof(BatchMeta) + count * sizeof(SegKv)
                      + (drafter ? (size_t) s.meta_slots * g.draft.layers * sizeof(bk::DraftSegKv) : 0);
         s.bmeta = static_cast<BatchMeta*>(a(s.meta_bytes));
-        if (s.bmeta) {
-            s.bkv = reinterpret_cast<SegKv*>(s.bmeta + 1);
-            s.bdkv = reinterpret_cast<bk::DraftSegKv*>(s.bkv + count);
-        }
     }
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -192,7 +188,12 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
                alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(),
                main ? m.verify_rows() : kRows, m.kv_host_vmm());
-    if (ok && bmeta && cudaMallocHost((void**) &bmeta_h, kStage * meta_bytes) != cudaSuccess) ok = false;
+    if (ok && bmeta) {
+        // Only a real device allocation has room for the tables after the header.
+        bkv = reinterpret_cast<SegKv*>(bmeta + 1);
+        if (m.has_drafter()) bdkv = reinterpret_cast<bk::DraftSegKv*>(bkv + (size_t) meta_slots * m.geo().n_layers);
+        if (cudaMallocHost((void**) &bmeta_h, kStage * meta_bytes) != cudaSuccess) ok = false;
+    }
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
