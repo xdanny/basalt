@@ -102,12 +102,12 @@ struct KvSegs {
     const SegKv* dev_c = nullptr;
 };
 
-/// Device-resident same-segment row groups for one `attn_rows` chunk of up to `kRows` rows.
+/// Device-resident same-segment row groups for a full verify window.
 struct AttnGroupDev {
     int32_t ngrp = 0;
-    uint8_t grp_r0[kRows] = {};
-    uint8_t grp_rn[kRows] = {};
-    uint8_t grp_seg[kRows] = {};
+    uint8_t grp_r0[kBatchRows] = {};
+    uint8_t grp_rn[kBatchRows] = {};
+    uint8_t grp_seg[kBatchRows] = {};
 };
 
 /// A tree window's key table (decode only): row r's kTreeSlots entries at tree + r * kTreeSlots are [0] w0, the window's
@@ -172,7 +172,7 @@ struct Attn {
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
-    const AttnGroupDev* dev_grp = nullptr;   ///< device-resident groups for this chunk (graph-reusable batch)
+    const AttnGroupDev* dev_grp = nullptr;   ///< device-resident groups for this window (graph-reusable batch)
     int dev_rg = 0;                          ///< RG (1, 4 or 8) matching `dev_grp`
     int dev_ngrp = 0;                        ///< grid.x upper bound matching `dev_grp` (0: rows)
 };

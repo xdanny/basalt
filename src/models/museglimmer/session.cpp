@@ -47,7 +47,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) g.chunk * E;
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
     const int64_t B = main ? (blog ? R : kRows) : 0;
-    const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
+    const int64_t attn = (int64_t) attn_scratch_floats((int) R, g.n_head, g.hd);
     const int64_t hraw = main && !reuse ? R * g.vocab_rows() : 0;
     float* battn = nullptr;
     if (main && !split) {
@@ -69,11 +69,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
     if (main && sessions > 1 && !split) {
         auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
-        constexpr size_t kChunks = kBatchRows / kRows;
         const int max_slots = std::min(sessions, bk::kWindowSegsMax);
         s.batch_dev_slots = max_slots;
         s.batch_dev_grp_off = up16(sizeof(bk::WindowSegs));
-        s.batch_dev_kv_off = up16(s.batch_dev_grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+        s.batch_dev_kv_off = up16(s.batch_dev_grp_off + 2 * sizeof(AttnGroupDev));
         const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
         s.batch_dev_dmeta_off = up16(s.batch_dev_kv_off + kv_bytes);
         s.batch_dev_dkv_off = up16(s.batch_dev_dmeta_off + sizeof(bk::AttnBatchMeta));
@@ -136,10 +135,9 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 uint64_t batch_dev_bytes(const Geometry& g, bool drafter, int sessions) {
     auto up16 = [](size_t n) { return (n + 15) & ~(size_t) 15; };
-    constexpr size_t kChunks = kBatchRows / kRows;
     const int max_slots = std::clamp(sessions, 1, bk::kWindowSegsMax);
     const size_t grp_off = up16(sizeof(bk::WindowSegs));
-    const size_t kv_off = up16(grp_off + 2 * kChunks * sizeof(AttnGroupDev));
+    const size_t kv_off = up16(grp_off + 2 * sizeof(AttnGroupDev));
     const size_t kv_bytes = (size_t) max_slots * (size_t) g.n_layers * sizeof(SegKv);
     const size_t dmeta_off = up16(kv_off + kv_bytes);
     const size_t dkv_off = up16(dmeta_off + sizeof(bk::AttnBatchMeta));

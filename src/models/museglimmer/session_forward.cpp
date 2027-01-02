@@ -131,41 +131,6 @@ KvSegs Session::kv_segs(int l) const {
     return s;
 }
 
-// The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
-// those of its rows: a row's arithmetic does not depend on the rows beside it.
-void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    const bool dev_batch = a.kv.dev_c != nullptr;
-    const AttnGroupDev* grp_base = dev_batch
-        ? reinterpret_cast<const AttnGroupDev*>(static_cast<const uint8_t*>(sh_->batch_dev) + sh_->batch_dev_grp_off) +
-              (a.sh.window > 0 ? 0 : (kBatchRows / kRows))
-        : nullptr;
-    for (int r0 = 0, ci = 0; r0 < rows; r0 += kRows, ++ci) {
-        const int n = std::min(kRows, rows - r0);
-        Attn g = a;
-        g.q = a.q + (size_t) r0 * qd;
-        g.pos = a.pos + r0;
-        g.gate = a.gate + (size_t) r0 * a.ld_gate;
-        g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
-        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
-        if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
-        if (dev_batch) {
-            g.dev_grp = grp_base + ci;
-            g.dev_rg = a.sh.window > 0 ? sh_->batch_rg_win : sh_->batch_rg_glob;
-            g.dev_ngrp = std::min(n, a.sh.window > 0 ? sh_->batch_ngrp_win : sh_->batch_ngrp_glob);
-        } else if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
-            g.kv.at.n = 0;
-            for (int k = 0; k < a.kv.at.n; ++k) {
-                const int b = std::max(a.kv.at.row0[k], r0), e = std::min(a.kv.at.row0[k + 1], r0 + n);
-                if (b >= e) continue;
-                g.kv.c[g.kv.at.n] = a.kv.c[k];
-                g.kv.at.row0[g.kv.at.n++] = b - r0;
-            }
-            g.kv.at.row0[g.kv.at.n] = n;
-        }
-        attn_decode(g, n, st);
-    }
-}
-
 // y [rows][m.rows], its rows `ld_y` apart, = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix
 // (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
@@ -384,7 +349,16 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_T = rows;
         }
         if (paired) capture_heads(*share, a, l, rows, st);
-        else attn_rows(a, qd, rows, st);
+        else {
+            if (a.kv.dev_c) {
+                const bool win = a.sh.window > 0;
+                const auto* base = static_cast<const uint8_t*>(sh_->batch_dev) + sh_->batch_dev_grp_off;
+                a.dev_grp = reinterpret_cast<const AttnGroupDev*>(base) + (win ? 0 : 1);
+                a.dev_rg = win ? sh_->batch_rg_win : sh_->batch_rg_glob;
+                a.dev_ngrp = win ? sh_->batch_ngrp_win : sh_->batch_ngrp_glob;
+            }
+            attn_decode(a, rows, st);
+        }
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
         if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);

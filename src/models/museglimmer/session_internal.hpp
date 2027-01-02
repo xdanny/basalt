@@ -101,7 +101,7 @@ struct Shared {
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
-    void* batch_dev = nullptr;                                           // device-staged batch segment tables (WindowSegs, AttnGroupDev[8], SegKv[L][slots], draft meta/kv)
+    void* batch_dev = nullptr;                                           // device-staged batch segment tables (WindowSegs, AttnGroupDev[2], SegKv[L][slots], draft meta/kv)
     void* batch_dev_h = nullptr;                                         // pinned host mirror for batch_dev (kStage ring slots)
     cudaEvent_t batch_ev[kStage] = {};                                   // completion events for batch_dev_h ring slots
     uint64_t batch_stage_n = 0;
@@ -367,7 +367,6 @@ private:
                  bool tree = false, int64_t remaining = 0);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
-    void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);

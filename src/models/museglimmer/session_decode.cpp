@@ -256,14 +256,12 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         const int rg_glob = max_seg > 4 && std::max<int64_t>(1024, m_.context()) > 4096 ? 8 : (max_seg > 1 ? 4 : 1);
         sh_->batch_rg_win = rg_win;
         sh_->batch_rg_glob = rg_glob;
-        constexpr int kChunks = kBatchRows / kRows;
         auto* grp_h = reinterpret_cast<AttnGroupDev*>(base_h + sh_->batch_dev_grp_off);
-        const auto fill_grp = [&](AttnGroupDev& dst, int r0, int n, int rg) -> int {
+        const auto fill_grp = [&](AttnGroupDev& dst, int rg) -> int {
             int ngrp = 0;
             for (int k = 0; k < v.n; ++k) {
-                const int b = std::max(v.w.segs[(size_t) k].row0, r0) - r0;
-                const int e = std::min(v.w.segs[(size_t) k].row0 + v.w.segs[(size_t) k].rows, r0 + n) - r0;
-                if (b >= e) continue;
+                const int b = v.w.segs[(size_t) k].row0;
+                const int e = b + v.w.segs[(size_t) k].rows;
                 for (int r = b; r < e; r += rg) {
                     dst.grp_r0[ngrp] = (uint8_t) r;
                     dst.grp_rn[ngrp] = (uint8_t) std::min(rg, e - r);
@@ -274,15 +272,9 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             dst.ngrp = ngrp;
             return ngrp;
         };
-        int max_ngrp_win = 1, max_ngrp_glob = 1;
-        for (int r0 = 0, ci = 0; r0 < v.w.rows; r0 += kRows, ++ci) {
-            const int n = std::min(kRows, v.w.rows - r0);
-            max_ngrp_win = std::max(max_ngrp_win, fill_grp(grp_h[ci], r0, n, rg_win));
-            max_ngrp_glob = std::max(max_ngrp_glob, fill_grp(grp_h[kChunks + ci], r0, n, rg_glob));
-        }
-        auto bucket_ngrp = [](int n) { return n <= 2 ? 2 : n <= 4 ? 4 : n <= 8 ? 8 : n <= 12 ? 12 : kRows; };
-        const int ngrp_win = bucket_ngrp(max_ngrp_win);
-        const int ngrp_glob = bucket_ngrp(max_ngrp_glob);
+        const auto bucket_ngrp = [](int n) { return n <= 2 ? 2 : (n + 3) / 4 * 4; };
+        const int ngrp_win = bucket_ngrp(fill_grp(grp_h[0], rg_win));
+        const int ngrp_glob = bucket_ngrp(fill_grp(grp_h[1], rg_glob));
         sh_->batch_ngrp_win = ngrp_win;
         sh_->batch_ngrp_glob = ngrp_glob;
         if (commit) {
