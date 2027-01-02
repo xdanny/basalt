@@ -326,19 +326,6 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
-    static const bool stats = [] {
-        const char* v = std::getenv("BASALT_MUSE_GRAPH_STATS");
-        return v && std::atoi(v) == 1;
-    }();
-    if (stats) {
-        const auto log = [](const char* name, const model::BatchGraphStats& a) {
-            basalt::log::info("basalt museglimmer", "%s graph hits=%llu captures=%llu seen=%llu graphless=%llu", name,
-                              (unsigned long long) a.hits, (unsigned long long) a.captures,
-                              (unsigned long long) a.seen, (unsigned long long) a.graphless);
-        };
-        log("verify", sh_->batch.stats);
-        log("draft", sh_->draft_stats);
-    }
     bool ok = synced == cudaSuccess;
     if (pipe_active_) {
         pipe_active_ = false;
