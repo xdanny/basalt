@@ -159,7 +159,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     if (solo) first.draft_solo(anchors[act[0].slot], pos[act[0].slot], B);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // A single batched pass scores all mask rows. The selector walks forward,
-    // so the requested prefix is unchanged, and the graph can ignore ask lengths.
+    // so a linear prefix is unchanged. A tree's node budget is part of the graph.
     const bool uniform = !tree && !m_.cut().split() && act.size() <= (size_t) per;
     if (uniform) {
         total = 0;
@@ -271,6 +271,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 key.push_back((uint64_t) (uintptr_t) ss[b.slot]);
                 key.push_back((uint64_t) b.is_tree);
                 if (uniform) {
+                    if (b.is_tree) key.push_back((uint64_t) b.drafts);
                     key.push_back((uint64_t) seg[a].min_pos);
                 } else {
                     key.push_back((uint64_t) b.drafts);
