@@ -49,9 +49,13 @@ void Session::drain_split_prompt_error(const char* reason) const {
 // Pieces with pictures always run the prompt path, even inside the first window.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
-    discard_pending_tree();
-    if (r.beside) on.emplace(m_.device());
-    else if (auto result = acquire_scratch(); !result.ok()) return result;
+    if (r.beside) {
+        if (pending_.rows) return {model::Status::Error, "museglimmer: unsettled tree window before beside prefill"};
+        on.emplace(m_.device());
+    } else {
+        if (pending_.rows && r.pos <= pending_.pos) discard_pending_tree();
+        if (auto result = acquire_scratch(); !result.ok()) return result;
+    }
     if (stale_ && r.pos > 0) return stale();
     keep_before(r.pos);
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
@@ -535,7 +539,7 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
-    discard_pending_tree();
+    if (pending_.rows && pos <= pending_.pos) discard_pending_tree();
     if (auto result = acquire_scratch(); !result.ok()) return result;
     if (stale_ && pos > 0) return stale();
     keep_before(pos);

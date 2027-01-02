@@ -432,6 +432,23 @@ int main(int argc, char** argv) {
             generated[i].push_back(next[i]);
         }
         std::vector<float> final_logits((size_t) started.model->desc().n_vocab), copied(final_logits.size());
+        auto continue_turn = [&](model::ModelSession& session, int64_t at, int32_t token, float* logits, bool pending) {
+            model::PrefillRequest q;
+            q.tokens = &token, q.n_tokens = 1, q.pos = at, q.total_tokens = (int) at + 1;
+            if (pending) {
+                q.beside = true;
+                const auto result = session.prefill_chunk(q);
+                check(result.status == model::Status::Error &&
+                          result.message == "museglimmer: unsettled tree window before beside prefill",
+                      "beside prefill rejects an unsettled tree");
+                q.beside = false;
+            }
+            need(session.prefill_chunk(q), "continue the turn");
+            int32_t follow = 323;
+            model::DecodeRequest r;
+            r.tokens = &follow, r.n_tokens = 1, r.pos = at + 1, r.logits = logits;
+            need(session.decode_window(r), "decode after continuation");
+        };
         size_t sampled_from[kSlots] = {};
         for (int round = 0; round < 10; ++round) {
             const int slots = round < 4 ? 2 : round < 6 ? 3 : 4;
@@ -493,6 +510,11 @@ int main(int argc, char** argv) {
                     check(!lead.decode_kept(dup, kept + start, 2).ok(), "duplicate rejected before commit");
                 }
                 if (round == 2 && !j) continue;   // the other pair must settle this group before staging
+                if (round == 9) {
+                    // Omit decode_kept. The continuation must compact the selected path itself.
+                    continue_turn(lead, pos[start], next[start], final_logits.data(), true);
+                    continue;
+                }
                 if (round == 5) lead.kv_trim(pos[start]);
                 else need(lead.decode_kept(s.data() + start, kept + start, slots), "commit paths");
             }
@@ -524,6 +546,11 @@ int main(int argc, char** argv) {
                 r.pos += r.n_tokens;
                 r.tokens = &id;
                 r.n_tokens = 1;
+            }
+            if (i == 0) {
+                continue_turn(session, r.pos, id, copied.data(), false);
+                check(std::memcmp(final_logits.data(), copied.data(), copied.size() * sizeof(float)) == 0,
+                      "continuation after an unsettled tree matches spec 0 bit for bit");
             }
         }
     };
