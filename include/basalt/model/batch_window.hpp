@@ -78,6 +78,11 @@ public:
     /// Every entry goes (a session whose conversation left: its graphs' memory with it).
     void clear() { entries_.clear(); }
 
+    template <class Pred>
+    void erase_if(Pred match) {
+        std::erase_if(entries_, [&](const Entry& e) { return match(e.key); });
+    }
+
 private:
     struct Entry {
         Key key;

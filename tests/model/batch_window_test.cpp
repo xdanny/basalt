@@ -88,6 +88,10 @@ int main() {
     lru.make_room();   // {3} was used longest ago
     check(lru.size() == 1 && lru.find({3}) == nullptr && lru.find({1}), "room for one more before an insert");
     check(lru.evict_oldest() && lru.size() == 0 && !lru.evict_oldest(), "the last entry goes, then none");
+    lru.insert({1, 2}, std::make_unique<int>(12));
+    lru.insert({2, 3}, std::make_unique<int>(23));
+    lru.erase_if([](const auto& key) { return key[1] == 3; });
+    check(lru.size() == 1 && lru.find({1, 2}) && !lru.find({2, 3}), "only matching compositions leave");
     basalt::model::GraphLru<int, std::pair<uint64_t, uint64_t>> pairs(1);
     pairs.insert({1, 2}, 12);
     check(pairs.find({1, 2}) && *pairs.find({1, 2}) == 12 && !pairs.find({2, 1}), "a fixed key compared whole");

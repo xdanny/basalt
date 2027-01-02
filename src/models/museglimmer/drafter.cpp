@@ -186,6 +186,8 @@ void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, co
 void Session::drop_draft_graphs() {
     block_graph_ = SoloGraph();
     commit_graphs_.clear();
+    // A prompt thread can retire a ring while other slots draft. Only the batch thread owns the cache.
+    stale_drafts_.store(true, std::memory_order_release);
 }
 
 void Session::draft_reset(int64_t pos) {

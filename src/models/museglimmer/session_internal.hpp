@@ -37,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -118,6 +119,8 @@ struct Shared {
     int batch_ngrp_glob = 1;
     model::BatchShared batch;
     std::unique_ptr<HeldVideo> video;
+    model::GraphLru<core::CapturedGraph> draft_batch_graphs{model::BatchShared::kGraphs};
+    model::GraphLru<uint8_t> draft_batch_seen{model::BatchShared::kSeen};
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
@@ -399,6 +402,8 @@ private:
     // read on the card
     void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
     void drop_draft_graphs();
+    // Invalidate before first use too, in case a retired session occupied the same address.
+    std::atomic<bool> stale_drafts_{true};
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
