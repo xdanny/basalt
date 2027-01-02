@@ -225,6 +225,7 @@ protected:
     bool batch_dev_segs() const { return !m_.cut().split() && !m_.kv_host_vmm() && !adapted_ && sh_ && sh_->batch_dev != nullptr; }
     bool batch_key_per_seg() const override { return !batch_dev_segs(); }
     bool batch_key_sessions() const override { return !batch_dev_segs(); }
+    bool batch_capture_first() const override { return batch_dev_segs(); }
     bool batch_stage0_capable() const override {
         const bool two = m_.cut().cards() == 2;
         return stage0_capable(adapter_, adapted_, m_.cut().cards(), two ? m_.device_of(0) : 0,

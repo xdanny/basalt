@@ -67,10 +67,10 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
         }
     } else if (core::CapturedGraph* g = sh.graphs.find(key)) {
         if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
-    } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
+    } else if (uint8_t* seen = sh.seen.find(key); !seen && !batch_capture_first()) {
         sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
-    } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
+    } else if ((seen && *seen == BatchShared::kGraphless) || batch_capture_held().load(std::memory_order_relaxed)) {
         if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
     } else {
         // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
@@ -106,7 +106,8 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
                 basalt::log::warn("basalt batch", "%s: a window's graph found no device memory: windows of its composition run without one",
                                   who.c_str());
             }
-            *seen = BatchShared::kGraphless;
+            if (seen) *seen = BatchShared::kGraphless;
+            else sh.seen.insert(std::move(key), uint8_t(BatchShared::kGraphless));
         } else {
             sh.graphs.insert(std::move(key), std::move(fresh));
         }

@@ -105,6 +105,8 @@ protected:
     virtual bool batch_key_per_seg() const { return true; }
     /// False when batch_forward's launches do not bake any session pointers (every session address read from device memory).
     virtual bool batch_key_sessions() const { return true; }
+    /// Capture bounded sets of reusable shapes without waiting for a repeat.
+    virtual bool batch_capture_first() const { return false; }
     /// False while this session holds state its batch path does not cover: the batch's windows run in turn.
     virtual bool batch_ready() const { return true; }
     /// On session i, queued on v.stream: exposes segment i's head rows to row_logprobs, copy_logits and resample_row

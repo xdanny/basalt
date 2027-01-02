@@ -47,6 +47,11 @@ Positions and tokens are staged on the card per row, so a captured graph replays
 (which rows belong to which session, and each session's cache addresses) is fixed per composition: the sessions and their
 row counts. A model captures one graph per composition and keeps the most recently used ones: 16 a slot of the start, up to 128 (`BatchShared::graph_cap`), which is what a start that charges for the graphs sets aside.
 
+When Muse Glimmer stages the segment table and cache addresses on the device, its verify graph can serve different
+sessions with the same total row count and forward options. The driver captures these shapes on first use when
+capture is allowed. Draft graphs still refer to individual rings. Before a reset slot drafts again, the batch thread
+drops the graphs and first sightings that mention it, leaving other slots' entries available.
+
 ### Scheduling slots x draft rows
 
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
