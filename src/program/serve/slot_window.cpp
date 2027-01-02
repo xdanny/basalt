@@ -526,7 +526,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
             !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
             sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
-        if (w.solo || !w.drafting) {
+        // The tree marker 2.0 carries no calibrated linear probability.
+        if (w.tree_acc < 0 && (w.solo || !w.drafting)) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
@@ -535,7 +536,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 if (T <= basalt::spec::DraftPolicy::kMaxT) bpolicy->observe_cost(T, ms);   // a longer series says nothing about its cost
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
-        } else if (!w.from_sfx) {
+        } else if (w.tree_acc < 0 && !w.from_sfx) {
             if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }

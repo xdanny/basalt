@@ -24,6 +24,7 @@ bool Session::disk_identity_extra(std::string& out) const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (auto result = flush_pending_tree_commit(); !result.ok()) return result;
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > g_.chunk)
         return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(g_.chunk) + " positions past the checkpoint"};
@@ -136,7 +137,11 @@ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t posit
 }
 
 model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
-    const auto* src = dynamic_cast<const Session*>(&from);
+    if (auto result = flush_pending_tree_commit(); !result.ok()) return result;
+    auto* src = dynamic_cast<Session*>(&from);
+    if (src) {
+        if (auto result = src->flush_pending_tree_commit(); !result.ok()) return result;
+    }
     core::CellCopyPlan plan;
     if (src == nullptr || !cells_plan(*src, positions, plan))
         return {model::Status::Refused, "museglimmer: incompatible positional caches"};
@@ -203,11 +208,13 @@ size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationK
 }
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (auto result = flush_pending_tree_commit(); !result.ok()) return result;
     return save_global(kv, positions, nullptr, nullptr);
 }
 
 model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                          core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    if (auto result = flush_pending_tree_commit(); !result.ok()) return result;
     return save_global(kv, positions, &reuse, reused_bytes);
 }
 
@@ -332,6 +339,10 @@ void Session::evict_graphs(uint64_t keep_bucket) {
 }
 
 void Session::kv_trim(int64_t positions) {
+    if (!flush_pending_tree_commit().ok()) {
+        stale_ = true;
+        return;
+    }
     keep_before(positions);
     mirrored_ = std::clamp<int64_t>(positions, 0, mirrored_);
     cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));

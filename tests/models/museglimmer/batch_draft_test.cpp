@@ -414,9 +414,85 @@ int main(int argc, char** argv) {
     const auto& loaded = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
     const bool crowded = !loaded.pack().mx8 && !loaded.pack().has_stq && loaded.geo().draft.block == 16 &&
                          !loaded.kv_host_vmm() && loaded.kv_type() == models::museglimmer::KvType::F16;
+    std::vector<int32_t> generated[kSlots];
+    if (crowded) {
+        for (int i = 0; i < kSlots; ++i) {
+            model::DecodeRequest init;
+            init.tokens = prompts[i].data();
+            init.n_tokens = (int) prompts[i].size();
+            init.next_token = next + i;
+            need(s[i]->decode_window(init), "tree prefix");
+            pos[i] = init.n_tokens;
+            generated[i].push_back(next[i]);
+        }
+        std::vector<float> final_logits((size_t) started.model->desc().n_vocab), copied(final_logits.size());
+        for (int round = 0; round < 10; ++round) {
+            int ask[] = {7, 7, 7, 7}, accepted[] = {-1, -1, -1, -1}, kept[kSlots];
+            int32_t nodes[kSlots][8] = {}, draws[kSlots][8] = {};
+            for (int i = 0; i < kSlots; ++i) s[i]->set_draft_tree(round % 2 == 0 || i % 2 == 0);
+            need(s[0]->draft_batch(s.data(), next, pos, ask, kSlots), "tree drafts");
+            for (int i = 0; i < kSlots; ++i) {
+                int len = 0;
+                nodes[i][0] = next[i];
+                need(s[i]->draft_end(nodes[i] + 1, conf[i], 7, len, {}), "tree draft_end");
+                check(len == 7, "eight verify rows");
+                w[i] = {};
+                w[i].tokens = nodes[i], w[i].n_tokens = len + 1, w[i].pos = pos[i];
+                w[i].row_tokens = draws[i], w[i].tree_accepted = accepted + i;
+            }
+            w[0].logits = final_logits.data();
+            need(s[0]->decode_batch(s.data(), w, kSlots), "tree verify");
+            for (int i = 0; i < kSlots; ++i) {
+                check((accepted[i] >= 0) == (round % 2 == 0 || i % 2 == 0), "tree and linear selection");
+                int len = accepted[i] + 1;
+                if (!len) {
+                    len = 1;
+                    while (len < 8 && nodes[i][len] == draws[i][len - 1]) ++len;
+                }
+                kept[i] = len;
+                generated[i].insert(generated[i].end(), draws[i], draws[i] + len);
+                next[i] = draws[i][len - 1];
+                pos[i] += len;
+            }
+            need(s[0]->copy_logits(kept[0] - 1, copied.data()), "tree copy_logits");
+            check(final_logits == copied, "tree final logits use the selected path");
+            float logp[8 * kernels::kLogprobStride] = {};
+            need(s[0]->row_logprobs(0, kept[0], draws[0], 0, logp), "tree row_logprobs");
+            for (int j = 0; j < kept[0]; ++j) {
+                int32_t redraw = -1;
+                need(s[0]->resample_row(j, nullptr, nullptr, redraw), "tree resample");
+                check(redraw == draws[0][j], "greedy redraw follows the path");
+            }
+            need(s[0]->decode_kept(s.data(), kept, kSlots), "commit paths");
+        }
+    }
     s.clear();
     started.sessions.clear();
     started.model.reset();
+    if (crowded) {
+        auto plain = req;
+        plain.draft = false;
+        plain.spec = 0;
+        plain.sessions = 1;
+        model::Started twin;
+        need(a->start(plain, twin), "spec 0 twin");
+        auto& session = *twin.sessions[0];
+        need(session.prepare(), "prepare twin");
+        for (int i = 0; i < kSlots; ++i) {
+            model::DecodeRequest r;
+            int32_t id = 0;
+            r.tokens = prompts[i].data();
+            r.n_tokens = (int) prompts[i].size();
+            r.next_token = &id;
+            for (int32_t expected : generated[i]) {
+                need(session.decode_window(r), "spec 0 step");
+                check(id == expected, "tree matches spec 0");
+                r.pos += r.n_tokens;
+                r.tokens = &id;
+                r.n_tokens = 1;
+            }
+        }
+    }
     req.sessions = crowded ? 25 : 16;
     const auto large = a->start(req, started);
     if (!large.ok() && (large.status == model::Status::Refused || core::settings_refused().load())) {

@@ -36,7 +36,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                       bool tree, int64_t remaining) {
     stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) x_->R * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     int64_t min_pos = pos0;
     if (positions)
         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
@@ -187,7 +187,7 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     }
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
-    if (view_ && ds_ && !no_context(*view_)) batch_commit(*view_);
+    if (view_ && ds_ && !tree && !no_context(*view_)) batch_commit(*view_);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
@@ -228,7 +228,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         sk.cell_bytes = cb;
         sk.pos = p_ptr;
         sk.rows = seg_rows;
-        sk.tree = tree;
+        sk.tree = tree ? tree + (size_t) (p_ptr - pos) * kTreeSlots : nullptr;
         sk.max_cells = seg_cap;
         sk.mode = mode;
         sk.from_cell = mode == StageHostMode::Tail ? p_cells : -1;
