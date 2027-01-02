@@ -367,9 +367,12 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, sh_->blog);
-    if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
+    if (m_.cut().split()) {
+        ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+        if (ok && ds_ && !no_context(v)) batch_commit(v);
+    } else {
+        body(v.w.rows, v.w.rows, sh_->blog);
+    }
     view_ = nullptr;
     return ok;
 }
