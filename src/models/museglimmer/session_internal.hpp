@@ -436,6 +436,7 @@ private:
     MuseGlimmerModel& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t draft_ready_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]

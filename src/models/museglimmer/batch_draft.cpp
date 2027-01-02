@@ -132,8 +132,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
     const cudaStream_t s = ss[act[0].slot]->stream_;
-    for (size_t a = 1; a < act.size(); ++a)
-        if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
+    for (size_t a = 1; a < act.size(); ++a) {
+        Session& peer = *ss[act[a].slot];
+        if (cudaEventRecord(peer.draft_ready_, peer.stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(s, peer.draft_ready_, 0) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: a draft stream dependency failed"};
+    }
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];
@@ -145,19 +149,25 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const bool combine = act.size() > (size_t) per && total <= sh.R && total <= wg::kRows;
     for (size_t a0 = 0; !solo && a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
+        // Each pass owns its leader's buffers until draft_end. A combined head
+        // can still read earlier passes' anchors after the last upload.
+        DraftState& input = *ss[act[a0].slot]->ds_;
+        int32_t* tok = input.blk;
+        int32_t* bpos = tok + R;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
         int r0[kernels::kWindowSegsMax + 1] = {};
         for (int k = 0; k < S; ++k) {
             const int i = act[a0 + (size_t) k].slot;
             DraftState& ds = *ss[i]->ds_;
             r0[k + 1] = r0[k] + B;
-            ds.tok_h[0] = anchors[i];
-            for (int t = 1; t < B; ++t) ds.tok_h[t] = dg.mask_id;
-            cudaMemcpyAsync(d.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync(ds.anchor, ds.tok_h, 4, cudaMemcpyHostToDevice, s);
-            upload_positions(ds.pos_h, d.bpos + (size_t) r0[k] * 3, B, pos[i], s);
+            int32_t* ids = input.blk_h + r0[k];
+            ids[0] = anchors[i];
+            std::fill(ids + 1, ids + B, dg.mask_id);
+            fill_positions(input.blk_h + R + 3 * r0[k], B, pos[i]);
             seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
         }
+        if (cudaMemcpyAsync(tok, input.blk_h, (size_t) R * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: draft input upload failed"};
         const size_t end = a0 + (size_t) S;
         const int start = act[a0].row;
         const int limit = end == act.size() ? total : act[end].row;
@@ -165,7 +175,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int Rh = limit - base;
         {
             bk::PdlScope pdl(true, true);
-            draft_layers(d.tok, d.bpos, seg, S, r0, R, s);
+            draft_layers(tok, bpos, seg, S, r0, R, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
             if (S > 1) {
@@ -185,15 +195,17 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
             if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                draft_tree(ds, d.tok, ds.anchor, B, s);
+                draft_tree(ds, tok, tok, B, s);
                 continue;
             }
             const int row = b.row - base;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
+            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, tok + 1, dg.top_k, d.lp,
                              d.lp_scratch, s, m_.head().rows);
+            const size_t pass0 = a - a % (size_t) per;
+            const int32_t* anchor = ss[act[pass0].slot]->ds_->blk + (a - pass0) * B;
             bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                               ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                               anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
         }
